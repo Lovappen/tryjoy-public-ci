@@ -1,0 +1,64 @@
+name: Controlled CI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: controlled-ci
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: approved-source
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare approved source
+        env:
+          SOURCE_REPOSITORY: ${{ secrets.CI_SOURCE_REPOSITORY }}
+          SOURCE_SHA: ${{ secrets.CI_SOURCE_SHA }}
+          SOURCE_TOKEN: ${{ secrets.CI_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "${SOURCE_REPOSITORY}" =~ ^Lovappen/[A-Za-z0-9_.-]+$ ]]
+          [[ "${SOURCE_SHA}" =~ ^[a-f0-9]{40}$ && -n "${SOURCE_TOKEN}" ]]
+          base="$RUNNER_TEMP/controlled-source"
+          mkdir "$base"
+          {
+            cd "$base"
+            git init -q
+            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags "https://github.com/$SOURCE_REPOSITORY.git" "$SOURCE_SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SOURCE_SHA" ]]
+            git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+            rm -rf .git
+          } >/dev/null 2>&1
+      - name: Run approved build and tests
+        env:
+          BUILD_IMAGE: ${{ secrets.CI_BUILD_IMAGE }}
+          BUILD_PROFILE: ${{ secrets.CI_BUILD_PROFILE }}
+        run: |
+          set -euo pipefail
+          case "$BUILD_PROFILE" in
+            maven) args=(mvn --batch-mode --offline verify) ;;
+            pnpm) args=(bash -ec 'pnpm install --offline --frozen-lockfile; pnpm build; pnpm test') ;;
+            *) exit 1 ;;
+          esac
+          [[ "$BUILD_IMAGE" =~ ^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]]
+          docker pull --quiet "$BUILD_IMAGE" >/dev/null 2>&1
+          docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+            --log-driver none --pids-limit 512 --entrypoint /usr/bin/env \
+            --mount "type=bind,source=$RUNNER_TEMP/controlled-source,target=/work" \
+            --workdir /work "$BUILD_IMAGE" "${args[@]}" >/dev/null 2>&1
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/controlled-source" >/dev/null 2>&1
