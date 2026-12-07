@@ -1,0 +1,145 @@
+name: Account Auth CI and Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact 40-hex commit SHA in Lovappen/tryfun-parent
+        required: true
+        type: string
+      source_branch:
+        description: Optional branch in Lovappen/tryfun-parent containing source_sha
+        required: false
+        default: codex/pocket-account-auth
+        type: string
+      publish_image:
+        description: Push container image to configured registry
+        required: false
+        default: true
+        type: boolean
+      isolate_queue:
+        description: Use per-SHA concurrency queue
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: account-auth-ci-${{ inputs.isolate_queue && inputs.source_sha || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to container registry if publishing
+        if: ${{ inputs.publish_image }}
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Registry login failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ -n "$REGISTRY_HOST" && -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin
+          echo "PASS: registry-login" >&3
+
+      - name: Fetch private tryfun-build and tryfun-parent at pinned SHA
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Source fetch failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && -n "$SOURCE_TOKEN" ]]
+          auth_header="Authorization: Basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+          mkdir -p "$RUNNER_TEMP/src/tryfun-build" "$RUNNER_TEMP/src/tryfun-parent"
+          (
+            cd "$RUNNER_TEMP/src/tryfun-build"
+            git init -q
+            git -c credential.helper= -c http.extraHeader="$auth_header" \
+              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-build.git 7297b6d85a98996f3a877d877a86b3a3e28a4f26 || \
+            git -c credential.helper= -c http.extraHeader="$auth_header" \
+              fetch --quiet --no-tags https://github.com/Lovappen/tryfun-build.git main
+            if git rev-parse --verify 7297b6d8^{commit} >/dev/null 2>&1; then
+              git -c core.hooksPath=/dev/null checkout --quiet --detach 7297b6d8
+            else
+              git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+            fi
+          )
+          (
+            cd "$RUNNER_TEMP/src/tryfun-parent"
+            git init -q
+            git -c credential.helper= -c http.extraHeader="$auth_header" \
+              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-parent.git "$SOURCE_SHA" || \
+            git -c credential.helper= -c http.extraHeader="$auth_header" \
+              fetch --quiet --depth=50 https://github.com/Lovappen/tryfun-parent.git "$SOURCE_BRANCH"
+            git -c core.hooksPath=/dev/null checkout --quiet --detach "$SOURCE_SHA"
+            [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          )
+          echo "PASS: source-checkout ($SOURCE_SHA)" >&3
+
+      - name: Run Maven Java 8 tests and build tryfun-account-auth package
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Maven test/package failed" >&3' ERR
+          exec >/dev/null 2>&1
+          WORK_LOG="$RUNNER_TEMP/mvn.log"
+          (
+            cd "$RUNNER_TEMP/src/tryfun-build"
+            mvn -B -ntp -DskipTests install
+            cd "$RUNNER_TEMP/src/tryfun-parent"
+            mvn -B -ntp -N install
+            mvn -B -ntp -pl tryfun-account-auth test package
+          ) >"$WORK_LOG" 2>&1 || {
+            grep -E '^(Tests run:|\[ERROR\]|Results:)' "$WORK_LOG" | tail -n 30 >&3 || true
+            exit 1
+          }
+          grep -E 'Tests run:' "$WORK_LOG" | tail -n 10 >&3 || true
+          echo "PASS: tryfun-account-auth mvn test package" >&3
+
+      - name: Build and push immutable OCI image
+        if: ${{ inputs.publish_image }}
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          IMAGE_REPO: ${{ vars.ACCOUNT_AUTH_IMAGE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Docker build/push failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ -n "$IMAGE_REPO" ]]
+          META="$RUNNER_TEMP/buildx-meta.json"
+          REPO_LOWER="${IMAGE_REPO,,}"
+          docker buildx build \
+            --provenance=false \
+            --sbom=false \
+            --tag "${REPO_LOWER}:sha-${SOURCE_SHA}" \
+            --output "type=image,push=true" \
+            --metadata-file "$META" \
+            "$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth"
+          DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
+          echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS: account-auth-image (${REPO_LOWER}@${DIGEST})" >&3
+
+      - name: Cleanup private source and registry auth
+        if: always()
+        run: |
+          docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/buildx-meta.json"
