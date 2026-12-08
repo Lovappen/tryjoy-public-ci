@@ -1,0 +1,103 @@
+name: Push Env Isolation CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_sha:
+        description: Exact 40-hex commit SHA in Lovappen/tryfun-build
+        required: true
+        default: f63ad977a3b86b06c194492bd5987874cb95bde9
+        type: string
+      build_branch:
+        description: Optional branch in Lovappen/tryfun-build containing build_sha
+        required: false
+        default: codex/push-env-isolation
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: push-env-isolation-ci-${{ inputs.build_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify-starter-push:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Guard runner state
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          echo 'PASS: execution-guard'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Fetch private tryfun-build at pinned SHA
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SOURCE_SHA: ${{ inputs.build_sha }}
+          SOURCE_BRANCH: ${{ inputs.build_branch }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          exec 3>&1
+          trap 'echo "::error::Source fetch failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && -n "$SOURCE_TOKEN" ]]
+          auth_header="Authorization: Basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+          mkdir -p "$RUNNER_TEMP/src/tryfun-build"
+          (
+            cd "$RUNNER_TEMP/src/tryfun-build"
+            git init -q
+            git -c credential.helper= -c http.extraHeader="$auth_header" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-build.git "$SOURCE_SHA" || \
+            git -c credential.helper= -c http.extraHeader="$auth_header" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=50 --no-tags https://github.com/Lovappen/tryfun-build.git "$SOURCE_BRANCH"
+            git -c core.hooksPath=/dev/null checkout --quiet --detach "$SOURCE_SHA"
+            [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          )
+          echo "PASS: source-checkout ($SOURCE_SHA)" >&3
+
+      - name: Build and test tryfun-spring-boot-starter-push
+        run: |
+          set -euo pipefail
+          set +x
+          exec 3>&1
+          trap 'echo "::error::Maven build/test failed" >&3' ERR
+          exec >/dev/null 2>&1
+          WORK_LOG="$RUNNER_TEMP/mvn.log"
+          (
+            cd "$RUNNER_TEMP/src/tryfun-build"
+            mvn -B -ntp -DskipTests install -pl tryfun-starters/tryfun-spring-boot-starter-push -am
+            mvn -B -ntp -pl tryfun-starters/tryfun-spring-boot-starter-push \
+              -DskipTests=false \
+              -Dtest="com.tryfun.push.jpush.JPush*Test,com.tryfun.push.UtilTest" \
+              test
+          ) >"$WORK_LOG" 2>&1 || {
+            grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 30 >&3 || true
+            exit 1
+          }
+          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 >&3 || true
+          echo "PASS: tryfun-spring-boot-starter-push unit tests" >&3
+
+      - name: Cleanup private source and logs
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" >/dev/null 2>&1
