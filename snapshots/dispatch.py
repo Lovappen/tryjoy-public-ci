@@ -119,13 +119,18 @@ def gh(*args: str, data: str | None = None) -> str:
         check=False,
     )
     if result.returncode != 0:
-        raise SnapshotError(f"GitHub CLI operation failed (exit {result.returncode}).")
+        lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()]
+        hint = f": {lines[-1]}" if lines else "."
+        raise SnapshotError(f"GitHub CLI operation failed (exit {result.returncode}){hint}")
     return result.stdout
 
 
 def resolve_read_token() -> str:
-    for key in ("TRYJOY_SNAPSHOT_READ_TOKEN", "DISPATCH_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
-        token = os.environ.pop(key, "").strip()
+    scoped = os.environ.pop("TRYJOY_SNAPSHOT_READ_TOKEN", "").strip()
+    if scoped:
+        return scoped
+    for key in ("DISPATCH_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(key, "").strip()
         if token:
             return token
     token = gh("auth", "token", "--hostname", "github.com").strip()
