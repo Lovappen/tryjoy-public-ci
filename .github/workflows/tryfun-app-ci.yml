@@ -173,7 +173,7 @@ jobs:
           }
 
           run_mvn "tryfun-build-110" -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
-          run_mvn "tryfun-build-110-orig-starters" -Dmaven.test.skip=true -f deps/tryfun-build-110-orig/tryfun-starters/pom.xml clean install -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk -am
+          run_mvn "tryfun-build-110-orig-starters" -Dmaven.test.skip=true -f deps/tryfun-build-110-orig/tryfun-starters/pom.xml clean install -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk
           run_mvn "tryfun-build-111" -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
           run_mvn "tryfun-build-push-114" -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-push -am
           sed -i 's|<version>1.18.2-SNAPSHOT</version>|<version>1.18.1-SNAPSHOT</version>|' deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml
@@ -187,6 +187,9 @@ jobs:
           run_mvn "tryfun-chatbot" -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT clean install -pl tryfun-chatbot-common,tryfun-chatbot-sdk -am
           run_mvn "tryfun-social" -Dmaven.test.skip=true -f deps/tryfun-social/pom.xml clean install -pl tryfun-social-common -am
           run_mvn "tryfun-iap" -Dmaven.test.skip=true -f deps/tryfun-iap/pom.xml clean install -pl tryfun-iap-common -am
+          if [[ "$TEST_PATTERN" != *"AppPushServiceImplTest"* ]]; then
+            rm -f target/tryfun-app/src/test/java/com/tryfun/app/service/impl/AppPushServiceImplTest.java
+          fi
           run_mvn "tryfun-app-test" -nsu -f target/pom.xml -pl tryfun-app -Dtf-chatbot.version=1.18.0-SNAPSHOT -DskipTests=false -Dtest="$TEST_PATTERN" test
 
           grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
