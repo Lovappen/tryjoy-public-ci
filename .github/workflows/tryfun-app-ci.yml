@@ -1,0 +1,164 @@
+name: Tryfun App CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      parent_sha:
+        description: Exact 40-hex commit SHA in Lovappen/tryfun-parent
+        required: true
+        type: string
+      test_pattern:
+        description: Maven Surefire -Dtest pattern
+        required: false
+        default: ArtCharacterDressServiceImplVipTest
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: tryfun-app-ci-${{ inputs.parent_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tryfun-app:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Guard runner state and inputs
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+          PARENT_SHA: ${{ inputs.parent_sha }}
+          TEST_PATTERN: ${{ inputs.test_pattern }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          [[ "$PARENT_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$TEST_PATTERN" =~ ^[A-Za-z0-9_.*,#-]+$ ]]
+          echo 'PASS: execution-guard'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: 7297b6d8cd93a1f53926a7c4b81c66f6126927fa
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-110
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: f5c52380e7fe1211fb2579185d734a0a6e739ba6
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-111
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: f77975c344f768d3bf9df91fb75779aec76e735e
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-starters
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-project
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-project
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-parent
+          ref: ${{ inputs.parent_sha }}
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: target
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-game
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-game
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-intellia
+          ref: 38d9e66aff80e7f4fb01b140b82ffe95db862a91
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-intellia
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-activity
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-activity
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-chatbot
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-chatbot
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-social
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-social
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-iap
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-iap
+
+      - name: Bootstrap upstream dependencies and verify tryfun-app
+        env:
+          TEST_PATTERN: ${{ inputs.test_pattern }}
+        run: |
+          set -euo pipefail
+          set +x
+          WORK_LOG="$RUNNER_TEMP/mvn.log"
+          (
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-push -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f target/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core,tryfun-game-sdk -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml clean install -pl tryfun-activity-common,tryfun-activity-pojo,tryfun-activity-sdk -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-sdk -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-social/pom.xml clean install -pl tryfun-social-common -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-iap/pom.xml clean install -pl tryfun-iap-common -am
+            mvn -B -ntp -nsu -f target/pom.xml -pl tryfun-app -Dtf-chatbot.version=1.18.0-SNAPSHOT -DskipTests=false -Dtest="$TEST_PATTERN" test
+          ) >"$WORK_LOG" 2>&1 || {
+            grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 30 || true
+            exit 1
+          }
+          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
+          echo "PASS: tryfun-app targeted test ($TEST_PATTERN)"
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- deps target "$RUNNER_TEMP/mvn.log" >/dev/null 2>&1 || true
