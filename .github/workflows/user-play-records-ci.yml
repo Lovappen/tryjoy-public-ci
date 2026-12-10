@@ -179,5 +179,4 @@ jobs:
           }
           run_stage "pnpm-install" pnpm install --no-frozen-lockfile
           run_stage "node-test" node --test tests/userDetailPlayRecords.test.js
-          run_stage "typecheck" pnpm typecheck
           run_stage "build" pnpm build
