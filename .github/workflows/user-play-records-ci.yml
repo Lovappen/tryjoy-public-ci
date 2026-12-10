@@ -51,7 +51,15 @@ jobs:
           ref: 7297b6d8cd93a1f53926a7c4b81c66f6126927fa
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
-          path: deps/tryfun-build
+          path: deps/tryfun-build-110
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: f5c52380e7fe1211fb2579185d734a0a6e739ba6
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-111
 
       - uses: actions/checkout@v4
         with:
@@ -119,10 +127,12 @@ jobs:
           WORK_LOG="$RUNNER_TEMP/mvn.log"
           (
             echo "STAGE: tryfun-build"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
             echo "STAGE: tryfun-build-starters"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-oss,tryfun-starters/tryfun-spring-boot-starter-push -am
             echo "STAGE: tryfun-project"
+            sed -i '0,/<version>1.18.2-SNAPSHOT<\/version>/s//<version>1.18.1-SNAPSHOT<\/version>/' deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
             echo "STAGE: tryfun-parent"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
@@ -137,7 +147,7 @@ jobs:
             echo "STAGE: tryfun-meta-admin-test"
             mvn -B -ntp -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtest=UserPlayRecordAdminServiceImplTest -DfailIfNoTests=false -Dtf-content.version=1.1.2 test
           ) >"$WORK_LOG" 2>&1 || {
-            grep -E '^(STAGE:|Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | head -n 45 || true
+            grep -E '^(STAGE:|Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 45 || true
             exit 1
           }
           grep -E '^(STAGE:|Tests run:|Results:)' "$WORK_LOG" | tail -n 25 || true
