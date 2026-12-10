@@ -151,9 +151,9 @@ jobs:
           <settings>
             <mirrors>
               <mirror>
-                <id>central-override</id>
-                <mirrorOf>central-netease,snapshots-netease</mirrorOf>
-                <url>https://repo.maven.apache.org/maven2</url>
+                <id>gcs-central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
               </mirror>
             </mirrors>
           </settings>
@@ -163,7 +163,7 @@ jobs:
           run_mvn() {
             local label="$1"
             shift
-            if mvn -B -ntp -s "$SETTINGS_XML" "$@" >"$WORK_LOG" 2>&1; then
+            if mvn -B -ntp -s "$SETTINGS_XML" -Dmaven.wagon.http.retryHandler.count=3 "$@" >"$WORK_LOG" 2>&1; then
               echo "PASS: $label"
             else
               echo "FAIL: $label" >&2
