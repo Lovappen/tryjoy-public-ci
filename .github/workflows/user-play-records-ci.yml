@@ -168,12 +168,25 @@ jobs:
           run_mvn "tryfun-metapower-common-181" -Dmaven.test.skip=true -f deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml clean install
           git -C deps/tryfun-project checkout -- tryfun-metapower/tryfun-metapower-common/pom.xml
           run_mvn "tryfun-project" -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
-          for pom in deps/tryfun-parent/pom.xml deps/tryfun-activity/pom.xml deps/tryfun-game/pom.xml deps/tryfun-chatbot/pom.xml deps/tryfun-intellia/pom.xml; do
-            sed -i -E \
-              -e 's|(<tf-(meta|vas|wallet|numerical)\.version>)1\.18\.0-SNAPSHOT(</tf-(meta|vas|wallet|numerical)\.version>)|\11.18.1-SNAPSHOT\3|g' \
-              -e 's|(<tf-content\.version>)1\.1\.1(</tf-content\.version>)|\11.1.2\2|g' \
-              "$pom"
-          done
+          python3 - <<'PY'
+          import pathlib, re
+          for p in [
+              "deps/tryfun-parent/pom.xml",
+              "deps/tryfun-activity/pom.xml",
+              "deps/tryfun-game/pom.xml",
+              "deps/tryfun-chatbot/pom.xml",
+              "deps/tryfun-intellia/pom.xml",
+          ]:
+              f = pathlib.Path(p)
+              s = f.read_text()
+              s = re.sub(
+                  r"(<tf-(?:meta|vas|wallet|numerical)\.version>)1\.18\.0-SNAPSHOT(</tf-(?:meta|vas|wallet|numerical)\.version>)",
+                  r"\g<1>1.18.1-SNAPSHOT\2",
+                  s,
+              )
+              s = s.replace("<tf-content.version>1.1.1</tf-content.version>", "<tf-content.version>1.1.2</tf-content.version>")
+              f.write_text(s)
+          PY
           run_mvn "tryfun-parent" -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
           run_mvn "tryfun-activity" -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
           run_mvn "tryfun-game" -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
