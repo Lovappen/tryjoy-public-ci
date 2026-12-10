@@ -168,11 +168,17 @@ jobs:
           run_mvn "tryfun-metapower-common-181" -Dmaven.test.skip=true -f deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml clean install
           git -C deps/tryfun-project checkout -- tryfun-metapower/tryfun-metapower-common/pom.xml
           run_mvn "tryfun-project" -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
+          for pom in deps/tryfun-parent/pom.xml deps/tryfun-activity/pom.xml deps/tryfun-game/pom.xml deps/tryfun-chatbot/pom.xml deps/tryfun-intellia/pom.xml; do
+            sed -i -E \
+              -e 's|(<tf-(meta|vas|wallet|numerical)\.version>)1\.18\.0-SNAPSHOT(</tf-(meta|vas|wallet|numerical)\.version>)|\11.18.1-SNAPSHOT\3|g' \
+              -e 's|(<tf-content\.version>)1\.1\.1(</tf-content\.version>)|\11.1.2\2|g' \
+              "$pom"
+          done
           run_mvn "tryfun-parent" -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
-          run_mvn "tryfun-activity" -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
-          run_mvn "tryfun-game" -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
+          run_mvn "tryfun-activity" -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
+          run_mvn "tryfun-game" -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
           run_mvn "tryfun-intellia" -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
-          run_mvn "tryfun-chatbot" -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
+          run_mvn "tryfun-chatbot" -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
           run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest=UserPlayRecordAdminServiceImplTest -DfailIfNoTests=false test
 
           grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
