@@ -118,21 +118,29 @@ jobs:
           set +x
           WORK_LOG="$RUNNER_TEMP/mvn.log"
           (
+            echo "STAGE: tryfun-build"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build/pom.xml clean install
+            echo "STAGE: tryfun-build-starters"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-oss,tryfun-starters/tryfun-spring-boot-starter-push -am
+            echo "STAGE: tryfun-project"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
+            echo "STAGE: tryfun-parent"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
+            echo "STAGE: tryfun-game"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
+            echo "STAGE: tryfun-intellia"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
+            echo "STAGE: tryfun-activity"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
+            echo "STAGE: tryfun-chatbot"
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
-            mvn -B -ntp -nsu -DskipTests -f target/pom.xml install -pl tryfun-admin-server -am
-            mvn -B -ntp -nsu -f target/pom.xml -pl tryfun-admin-server -DskipTests=false -Dtest=UserPlayRecordAdminServiceImplTest test
+            echo "STAGE: tryfun-meta-admin-test"
+            mvn -B -ntp -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtest=UserPlayRecordAdminServiceImplTest -DfailIfNoTests=false -Dtf-content.version=1.1.2 test
           ) >"$WORK_LOG" 2>&1 || {
-            grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 30 || true
+            grep -E '^(STAGE:|Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | head -n 45 || true
             exit 1
           }
-          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
+          grep -E '^(STAGE:|Tests run:|Results:)' "$WORK_LOG" | tail -n 25 || true
           echo "PASS: tryfun-meta-admin compile & UserPlayRecordAdminServiceImplTest"
 
   verify-frontend:
