@@ -1,0 +1,183 @@
+name: User Play Records CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      meta_admin_sha:
+        description: Exact 40-hex commit SHA in Lovappen/tryfun-meta-admin
+        required: true
+        type: string
+      admin_sha:
+        description: Exact 40-hex commit SHA in Lovappen/admin
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: user-play-records-ci-${{ inputs.meta_admin_sha }}-${{ inputs.admin_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify-backend:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Guard runner state
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          echo 'PASS: execution-guard'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-project
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-project
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-parent
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-parent
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-game
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-game
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-intellia
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-intellia
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-activity
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-activity
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-chatbot
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-chatbot
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-meta-admin
+          ref: ${{ inputs.meta_admin_sha }}
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: target
+
+      - name: Bootstrap upstream dependencies and verify tryfun-meta-admin
+        run: |
+          set -euo pipefail
+          set +x
+          WORK_LOG="$RUNNER_TEMP/mvn.log"
+          (
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
+            mvn -B -ntp -DskipTests -f target/pom.xml compile test-compile -pl tryfun-admin-server -am
+            mvn -B -ntp -f target/pom.xml -pl tryfun-admin-server -DskipTests=false -Dtest=UserPlayRecordAdminServiceImplTest test
+          ) >"$WORK_LOG" 2>&1 || {
+            grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 30 || true
+            exit 1
+          }
+          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
+          echo "PASS: tryfun-meta-admin compile & UserPlayRecordAdminServiceImplTest"
+
+  verify-frontend:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Guard runner state
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          echo 'PASS: execution-guard'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/admin
+          ref: ${{ inputs.admin_sha }}
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: admin-src
+
+      - name: Verify admin tests, typecheck, and build
+        env:
+          CI: "true"
+          HUSKY: "0"
+        run: |
+          set -euo pipefail
+          set +x
+          npm install -g pnpm@9 >/dev/null 2>&1
+          run_stage() {
+            local label="$1"
+            shift
+            local log_file="$RUNNER_TEMP/${label}.log"
+            if ( cd admin-src && "$@" ) >"$log_file" 2>&1; then
+              echo "PASS: $label"
+            else
+              local status=$?
+              tail -n 25 "$log_file" || true
+              exit "$status"
+            fi
+          }
+          run_stage "pnpm-install" pnpm install --no-frozen-lockfile
+          run_stage "node-test" node --test tests/userDetailPlayRecords.test.js
+          run_stage "typecheck" pnpm typecheck
+          run_stage "build" pnpm build
