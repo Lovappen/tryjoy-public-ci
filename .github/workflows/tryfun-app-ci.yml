@@ -107,7 +107,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lovappen/tryfun-intellia
-          ref: 38d9e66aff80e7f4fb01b140b82ffe95db862a91
+          ref: 77e622a981b5191619abcd22759400a139158e8d
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-intellia
