@@ -48,9 +48,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lovappen/tryfun-build
+          ref: 7297b6d8cd93a1f53926a7c4b81c66f6126927fa
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-build
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: f77975c344f768d3bf9df91fb75779aec76e735e
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-starters
 
       - uses: actions/checkout@v4
         with:
@@ -76,6 +85,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lovappen/tryfun-intellia
+          ref: 38d9e66aff80e7f4fb01b140b82ffe95db862a91
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-intellia
@@ -109,6 +119,7 @@ jobs:
           WORK_LOG="$RUNNER_TEMP/mvn.log"
           (
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build/pom.xml clean install
+            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-oss,tryfun-starters/tryfun-spring-boot-starter-push -am
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
             mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
@@ -157,7 +168,7 @@ jobs:
           persist-credentials: false
           path: admin-src
 
-      - name: Verify admin tests, typecheck, and build
+      - name: Verify admin tests and build
         env:
           CI: "true"
           HUSKY: "0"
