@@ -73,7 +73,7 @@ jobs:
             cd "$RUNNER_TEMP/src/tryfun-build"
             git init -q
             git -c credential.helper= -c http.extraHeader="$auth_header" \
-              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-build.git 7297b6d85a98996f3a877d877a86b3a3e28a4f26 || \
+              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-build.git 7297b6d8cd93a1f53926a7c4b81c66f6126927fa || \
             git -c credential.helper= -c http.extraHeader="$auth_header" \
               fetch --quiet --no-tags https://github.com/Lovappen/tryfun-build.git main
             if git rev-parse --verify 7297b6d8^{commit} >/dev/null 2>&1; then
@@ -100,17 +100,33 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Maven test/package failed" >&3' ERR
           exec >/dev/null 2>&1
+          SETTINGS_XML="$RUNNER_TEMP/ci-settings.xml"
+          cat >"$SETTINGS_XML" <<'SETTINGS_EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>gcs-central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          SETTINGS_EOF
           WORK_LOG="$RUNNER_TEMP/mvn.log"
-          (
-            cd "$RUNNER_TEMP/src/tryfun-build"
-            mvn -B -ntp -DskipTests install
-            cd "$RUNNER_TEMP/src/tryfun-parent"
-            mvn -B -ntp -N install
-            mvn -B -ntp -pl tryfun-account-auth test package
-          ) >"$WORK_LOG" 2>&1 || {
-            grep -E '^(Tests run:|\[ERROR\]|Results:)' "$WORK_LOG" | tail -n 30 >&3 || true
-            exit 1
+          run_mvn() {
+            local label="$1"
+            shift
+            if mvn -B -ntp -s "$SETTINGS_XML" -Dmaven.wagon.http.retryHandler.count=3 "$@" >"$WORK_LOG" 2>&1; then
+              echo "PASS: $label" >&3
+            else
+              echo "FAIL: $label" >&3
+              grep -E '^(Tests run:|\[ERROR\]|Results:)' "$WORK_LOG" | tail -n 30 >&3 || true
+              exit 1
+            fi
           }
+          run_mvn "tryfun-build-110" -Dmaven.test.skip=true -f "$RUNNER_TEMP/src/tryfun-build/pom.xml" clean install
+          run_mvn "tryfun-parent-root" -Dmaven.test.skip=true -N -f "$RUNNER_TEMP/src/tryfun-parent/pom.xml" clean install
+          run_mvn "tryfun-account-auth-test-package" -nsu -f "$RUNNER_TEMP/src/tryfun-parent/pom.xml" -pl tryfun-account-auth -DskipTests=false test package
           grep -E 'Tests run:' "$WORK_LOG" | tail -n 10 >&3 || true
           echo "PASS: tryfun-account-auth mvn test package" >&3
 
@@ -128,10 +144,11 @@ jobs:
           META="$RUNNER_TEMP/buildx-meta.json"
           REPO_LOWER="${IMAGE_REPO,,}"
           docker buildx build \
+            --platform linux/amd64 \
             --provenance=false \
             --sbom=false \
             --tag "${REPO_LOWER}:sha-${SOURCE_SHA}" \
-            --output "type=image,push=true" \
+            --output "type=image,push=true,oci-mediatypes=false" \
             --metadata-file "$META" \
             "$RUNNER_TEMP/src/tryfun-parent/tryfun-account-auth"
           DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
@@ -142,4 +159,4 @@ jobs:
         if: always()
         run: |
           docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
-          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/buildx-meta.json"
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json"
