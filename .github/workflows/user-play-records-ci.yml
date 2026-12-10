@@ -31,6 +31,7 @@ jobs:
       - name: Guard runner state
         env:
           RUN_DEBUG: ${{ runner.debug }}
+          META_SHA: ${{ inputs.meta_admin_sha }}
         run: |
           set -euo pipefail
           set +x
@@ -38,6 +39,7 @@ jobs:
             echo 'Debug execution is rejected.' >&2
             exit 1
           fi
+          [[ "$META_SHA" =~ ^[a-f0-9]{40}$ ]]
           echo 'PASS: execution-guard'
 
       - uses: actions/setup-java@v4
@@ -52,6 +54,14 @@ jobs:
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-build-110
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-110-orig
 
       - uses: actions/checkout@v4
         with:
@@ -85,6 +95,13 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
+          repository: Lovappen/tryfun-activity
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-activity
+
+      - uses: actions/checkout@v4
+        with:
           repository: Lovappen/tryfun-game
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
@@ -97,13 +114,6 @@ jobs:
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-intellia
-
-      - uses: actions/checkout@v4
-        with:
-          repository: Lovappen/tryfun-activity
-          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
-          persist-credentials: false
-          path: deps/tryfun-activity
 
       - uses: actions/checkout@v4
         with:
@@ -124,34 +134,53 @@ jobs:
         run: |
           set -euo pipefail
           set +x
+          SETTINGS_XML="$RUNNER_TEMP/ci-settings.xml"
+          cat >"$SETTINGS_XML" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>gcs-central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
           WORK_LOG="$RUNNER_TEMP/mvn.log"
-          (
-            echo "STAGE: tryfun-build"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
-            echo "STAGE: tryfun-build-starters"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-oss,tryfun-starters/tryfun-spring-boot-starter-push -am
-            echo "STAGE: tryfun-project"
-            sed -i '0,/<version>1.18.2-SNAPSHOT<\/version>/s//<version>1.18.1-SNAPSHOT<\/version>/' deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
-            echo "STAGE: tryfun-parent"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
-            echo "STAGE: tryfun-game"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
-            echo "STAGE: tryfun-intellia"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
-            echo "STAGE: tryfun-activity"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
-            echo "STAGE: tryfun-chatbot"
-            mvn -B -ntp -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
-            echo "STAGE: tryfun-meta-admin-test"
-            mvn -B -ntp -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtest=UserPlayRecordAdminServiceImplTest -DfailIfNoTests=false -Dtf-content.version=1.1.2 test
-          ) >"$WORK_LOG" 2>&1 || {
-            grep -E '^(STAGE:|Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 45 || true
-            exit 1
+          run_mvn() {
+            local label="$1"
+            shift
+            if mvn -B -ntp -s "$SETTINGS_XML" -Dmaven.wagon.http.retryHandler.count=3 "$@" >"$WORK_LOG" 2>&1; then
+              echo "PASS: $label"
+            else
+              echo "FAIL: $label" >&2
+              grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 35 >&2 || true
+              exit 1
+            fi
           }
-          grep -E '^(STAGE:|Tests run:|Results:)' "$WORK_LOG" | tail -n 25 || true
+
+          run_mvn "tryfun-build-110" -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
+          run_mvn "tryfun-build-110-orig-starters" -Dmaven.test.skip=true -f deps/tryfun-build-110-orig/tryfun-starters/pom.xml clean install -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk -am
+          run_mvn "tryfun-build-111" -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
+          run_mvn "tryfun-build-starters" -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-oss,tryfun-starters/tryfun-spring-boot-starter-push -am
+          sed -i 's|<version>1.18.2-SNAPSHOT</version>|<version>1.18.1-SNAPSHOT</version>|' deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml
+          run_mvn "tryfun-metapower-common-181" -Dmaven.test.skip=true -f deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml clean install
+          git -C deps/tryfun-project checkout -- tryfun-metapower/tryfun-metapower-common/pom.xml
+          run_mvn "tryfun-project" -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
+          run_mvn "tryfun-parent" -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core -am
+          run_mvn "tryfun-activity" -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT clean install -pl tryfun-activity-common,tryfun-activity-pojo -am
+          run_mvn "tryfun-game" -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
+          run_mvn "tryfun-intellia" -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
+          run_mvn "tryfun-chatbot" -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
+          run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest=UserPlayRecordAdminServiceImplTest -DfailIfNoTests=false test
+
+          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
           echo "PASS: tryfun-meta-admin compile & UserPlayRecordAdminServiceImplTest"
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- deps target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" >/dev/null 2>&1 || true
 
   verify-frontend:
     if: >-
@@ -165,6 +194,7 @@ jobs:
       - name: Guard runner state
         env:
           RUN_DEBUG: ${{ runner.debug }}
+          ADMIN_SHA: ${{ inputs.admin_sha }}
         run: |
           set -euo pipefail
           set +x
@@ -172,6 +202,7 @@ jobs:
             echo 'Debug execution is rejected.' >&2
             exit 1
           fi
+          [[ "$ADMIN_SHA" =~ ^[a-f0-9]{40}$ ]]
           echo 'PASS: execution-guard'
 
       - uses: actions/setup-node@v4
@@ -209,3 +240,7 @@ jobs:
           run_stage "pnpm-install" pnpm install --no-frozen-lockfile
           run_stage "node-test" node --test tests/userDetailPlayRecords.test.js
           run_stage "build" pnpm build
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- admin-src "$RUNNER_TEMP"/*.log >/dev/null 2>&1 || true
