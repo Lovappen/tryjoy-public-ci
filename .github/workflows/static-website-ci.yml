@@ -1,0 +1,74 @@
+name: Static website CI
+run-name: Static website verification ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact 40-hex static website revision to verify
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: static-website-ci-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch approved static source
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_REPOSITORY: ${{ secrets.STATIC_CI_SOURCE_REPOSITORY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TOKEN: ${{ secrets.STATIC_CI_SOURCE_TOKEN || secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          if [[ ! "$SOURCE_REPOSITORY" =~ ^Lovappen/[A-Za-z0-9_.-]+$ ||
+                ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ || -z "$SOURCE_TOKEN" ]]; then
+            echo 'Static source settings are missing or invalid.' >&2
+            exit 1
+          fi
+          umask 077
+          source="$RUNNER_TEMP/static-website-source"
+          mkdir "$source"
+          auth="$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+          (
+            cd "$source"
+            git init -q
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags "https://github.com/$SOURCE_REPOSITORY.git" "$SOURCE_SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SOURCE_SHA" ]]
+            git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+            rm -rf .git
+          ) >/dev/null 2>&1
+          echo 'PASS: static source checked out'
+
+      - name: Run static website checks
+        run: |
+          set -euo pipefail
+          image=node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+          docker pull --quiet "$image" >/dev/null 2>&1
+          docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+            --log-driver none --pids-limit 512 --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$RUNNER_TEMP/static-website-source,target=/work,readonly" \
+            --workdir /work "$image" sh -ec 'node --test tests/*.test.mjs' >/dev/null 2>&1
+          echo 'PASS: static website checks'
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/static-website-source"
