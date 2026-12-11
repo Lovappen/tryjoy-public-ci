@@ -1,0 +1,93 @@
+name: H5 scaffold CI
+run-name: H5 scaffold verification ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact 40-hex activity repository revision to verify
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: h5-scaffold-ci-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch exact approved revision
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ || -z "$SOURCE_TOKEN" ]]; then
+            echo 'H5 source settings are missing or invalid.' >&2
+            exit 1
+          fi
+          umask 077
+          source="$RUNNER_TEMP/h5-scaffold-source"
+          mkdir "$source"
+          auth="$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+          (
+            set -e
+            cd "$source"
+            git init -q
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/activity-landing-pages.git "$SOURCE_SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SOURCE_SHA" ]]
+            git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+            rm -rf .git
+          ) >/dev/null 2>&1
+          echo 'PASS: exact H5 revision checked out'
+
+      - name: Verify App contract and generate both scaffold versions
+        run: |
+          set -euo pipefail
+          image=node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+          docker pull --quiet "$image" >/dev/null 2>&1
+          docker run --rm --interactive --network none --cap-drop ALL --security-opt=no-new-privileges \
+            --log-driver none --pids-limit 512 --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$RUNNER_TEMP/h5-scaffold-source,target=/work,readonly" \
+            --workdir /work "$image" bash -s >/dev/null 2>&1 <<'CHECKS'
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          contract='the opt-in scaffold uses new brand and download URLs with the same App launch API'
+          node --test --test-name-pattern="^$contract$" tests/activity-pages.test.mjs >"$fixture/contract.tap"
+          grep -Eq "^ok [0-9]+ - $contract$" "$fixture/contract.tap"
+
+          mkdir -p "$fixture/scripts" "$fixture/templates"
+          cp scripts/new-activity.sh "$fixture/scripts/"
+          for template in act-scaffold act-scaffold-v2; do
+            cp -a "templates/$template" "$fixture/templates/"
+            bash "$fixture/scripts/new-activity.sh" "$template-check" "$template"
+            generated="$fixture/activities/$template-check"
+            cmp "$generated/common.js" "templates/$template/common.js"
+            grep -Fq "<title>$template-check</title>" "$generated/index.html"
+            grep -Fq 'src="common.js' "$generated/index.html"
+            node -e 'const a = require(process.argv[1]); if (a.name !== process.argv[2] || a.entry !== "index.html" || a.publicPath !== a.name) process.exit(1)' \
+              "$generated/activity.json" "$template-check"
+          done
+          CHECKS
+          echo 'PASS: H5 scaffold App contract and v1/v2 generation'
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/h5-scaffold-source"
