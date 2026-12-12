@@ -1,0 +1,191 @@
+name: Chatbot Budget CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      chatbot_sha:
+        description: Reviewed 40-hex commit in Lovappen/tryfun-chatbot
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch pinned sources
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+          CHATBOT_SHA: ${{ inputs.chatbot_sha }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ||
+                ! "$CHATBOT_SHA" =~ ^[[:xdigit:]]{40}$ || -z "$SOURCE_TOKEN" ]]; then
+            echo 'FAIL: execution guard' >&2
+            exit 1
+          fi
+          work="$RUNNER_TEMP/chat-budget"
+          mkdir "$work"
+          cd "$work"
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
+          unset SOURCE_TOKEN
+
+          fetch_source() {
+            local repository="$1" sha="$2" directory="$3"
+            if ! (
+              mkdir "$directory" &&
+              cd "$directory" &&
+              git init -q &&
+              git -c credential.helper= -c http.followRedirects=false \
+                -c http.extraHeader="Authorization: Basic $auth" \
+                fetch --quiet --depth=1 --no-tags "https://github.com/Lovappen/$repository.git" "$sha" &&
+              [[ "$(git rev-parse FETCH_HEAD)" == "$sha" ]] &&
+              git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD &&
+              rm -rf .git
+            ) >/dev/null 2>&1; then
+              echo "FAIL: fetch $repository" >&2
+              exit 1
+            fi
+          }
+
+          fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot
+          fetch_source tryfun-build 7297b6d8cd93a1f53926a7c4b81c66f6126927fa build-110
+          fetch_source tryfun-build 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6 build-original
+          fetch_source tryfun-build 4efed826a3fc01dbfb192255a56c2efaed4a6e3e build-sr1
+          fetch_source tryfun-build f5c52380e7fe1211fb2579185d734a0a6e739ba6 build-111
+          fetch_source tryfun-build f77975c344f768d3bf9df91fb75779aec76e735e build-starters
+          fetch_source tryfun-project 5d634603aa26958f2e95ef598474c3cc6e706c15 project
+          fetch_source tryfun-parent 61dcbf986b638e3fdd05336c3e48890c692ad38c parent
+          fetch_source tryfun-activity d7bdcbf75b471b229116710298174e9eba9207be activity
+          fetch_source tryfun-game ed05a9c1df04448b6e3bbd714ab26665d40a316e game
+          echo 'PASS: source checkout'
+
+      - name: Bootstrap dependencies and run focused tests
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          work="$PWD"
+          export JAVA_HOME="${JAVA_HOME_8_X64:?JDK 8 required}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          cat >settings.xml <<'XML'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>gcs-central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          XML
+
+          run_maven() {
+            local stage="$1" directory="$2"
+            shift 2
+            if ! (
+              cd "$directory" &&
+              env -i PATH="$PATH" JAVA_HOME="$JAVA_HOME" HOME="$work" LANG=C.UTF-8 \
+                mvn -B -ntp -s "$work/settings.xml" "-Dmaven.repo.local=$work/m2" \
+                -Dmaven.wagon.http.retryHandler.count=3 "$@"
+            ) >"$work/maven.log" 2>&1; then
+              echo "FAIL: $stage" >&2
+              exit 1
+            fi
+            echo "PASS: $stage"
+          }
+
+          install_dependencies() {
+            local stage="$1" directory="$2"
+            shift 2
+            run_maven "$stage" "$directory" -Dmaven.test.skip=true "$@" clean install
+          }
+
+          # Reuse the User Play Records bootstrap for shared dependency versions.
+          install_dependencies build-110 build-110
+          install_dependencies original-starters build-original/tryfun-starters \
+            -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk -am
+          install_dependencies chatbot-sr1 build-sr1/tryfun-starters/tryfun-spring-boot-starter
+          install_dependencies build-111 build-111
+          install_dependencies build-starters build-starters \
+            -pl tryfun-starters/tryfun-spring-boot-starter-oss,tryfun-starters/tryfun-spring-boot-starter-push -am
+
+          common_pom=project/tryfun-metapower/tryfun-metapower-common/pom.xml
+          cp "$common_pom" common-pom.original
+          sed -i 's|<version>1.18.2-SNAPSHOT</version>|<version>1.18.1-SNAPSHOT</version>|' "$common_pom"
+          install_dependencies metapower-common-181 project/tryfun-metapower/tryfun-metapower-common
+          mv common-pom.original "$common_pom"
+          install_dependencies project project
+
+          shared_versions=(
+            -Dtf-meta.version=1.18.1-SNAPSHOT
+            -Dtf-vas.version=1.18.1-SNAPSHOT
+            -Dtf-wallet.version=1.18.1-SNAPSHOT
+            -Dtf-numerical.version=1.18.1-SNAPSHOT
+            -Dtf-content.version=1.1.2
+          )
+          install_dependencies parent-sdks parent -pl tryfun-art-sdk,tryfun-toy-sdk -am "${shared_versions[@]}"
+          install_dependencies activity-common activity -pl tryfun-activity-common -am "${shared_versions[@]}"
+          install_dependencies game-sdk game -pl tryfun-game-sdk -am "${shared_versions[@]}"
+
+          tests=(
+            ChatContextAssemblerTest
+            ChatContextBudgetAblationTest
+            ChatContextAssemblerQuarantineTest
+          )
+          test_selector=$(IFS=,; echo "${tests[*]}")
+          run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
+            "${shared_versions[@]}" -Dmaven.test.skip=false -DskipTests=false \
+            "-Dtest=$test_selector" -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dmaven.test.redirectTestOutputToFile=true test
+
+          # Reactor siblings may have no matches. Require every selected class in the server.
+          if ! python3 - "${tests[@]}" 2>/dev/null <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          reports = Path("chatbot/tryfun-chatbot-server/target/surefire-reports")
+          for test in sys.argv[1:]:
+              files = list(reports.glob(f"TEST-*.{test}.xml"))
+              if len(files) != 1:
+                  sys.exit(1)
+              suite = ET.parse(files[0]).getroot()
+              if int(suite.attrib["tests"]) <= int(suite.attrib.get("skipped", 0)):
+                  sys.exit(1)
+              if any(int(suite.attrib.get(field, 0)) for field in ("failures", "errors")):
+                  sys.exit(1)
+
+          metrics = [
+              line
+              for report in reports.glob("*.ChatContextBudgetAblationTest-output.txt")
+              for line in report.read_bytes().split(b"\n")
+              if re.fullmatch(rb"BUDGET_METRIC(?: [0-9]+)+", line)
+          ]
+          if not metrics:
+              sys.exit(1)
+          for metric in metrics:
+              print(metric.decode("ascii"))
+          PY
+          then
+            echo 'FAIL: required test reports or budget metrics missing or invalid' >&2
+            exit 1
+          fi
+          echo 'PASS: required test reports and budget metrics'
+
+      - name: Clean ephemeral workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/chat-budget" >/dev/null 2>&1
