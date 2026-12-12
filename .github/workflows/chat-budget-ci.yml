@@ -7,8 +7,16 @@ on:
         description: Reviewed 40-hex commit in Lovappen/tryfun-chatbot
         required: true
         type: string
+      publish_test_image:
+        description: Publish the pinned candidate to the private TEST image repository
+        type: boolean
+        default: false
 
 permissions: {}
+
+env:
+  TEST_CHATBOT_SHA: 6079027d96a3818fc13afa20fb3cabe2013def2a
+  TEST_CHATBOT_TREE: 1ca3b36e4d04a89665fd3f9df60e79208ebe6ec2
 
 jobs:
   verify:
@@ -18,7 +26,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.fork == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -27,6 +35,7 @@ jobs:
         env:
           RUN_DEBUG: ${{ runner.debug }}
           CHATBOT_SHA: ${{ inputs.chatbot_sha }}
+          PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
         run: |
           set -euo pipefail
@@ -36,6 +45,11 @@ jobs:
             echo 'FAIL: execution guard' >&2
             exit 1
           fi
+          if [[ "$PUBLISH_TEST_IMAGE" == true &&
+                ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
+            echo 'FAIL: TEST publication requires the pinned commit and a new run' >&2
+            exit 1
+          fi
           work="$RUNNER_TEMP/chat-budget"
           mkdir "$work"
           cd "$work"
@@ -43,7 +57,7 @@ jobs:
           unset SOURCE_TOKEN
 
           fetch_source() {
-            local repository="$1" sha="$2" directory="$3"
+            local repository="$1" sha="$2" directory="$3" tree="${4:-}"
             if ! (
               mkdir "$directory" &&
               cd "$directory" &&
@@ -52,6 +66,7 @@ jobs:
                 -c http.extraHeader="Authorization: Basic $auth" \
                 fetch --quiet --depth=1 --no-tags "https://github.com/Lovappen/$repository.git" "$sha" &&
               [[ "$(git rev-parse FETCH_HEAD)" == "$sha" ]] &&
+              [[ -z "$tree" || "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$tree" ]] &&
               git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD &&
               rm -rf .git
             ) >/dev/null 2>&1; then
@@ -60,7 +75,11 @@ jobs:
             fi
           }
 
-          fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot
+          chatbot_tree=''
+          if [[ "$PUBLISH_TEST_IMAGE" == true ]]; then
+            chatbot_tree="$TEST_CHATBOT_TREE"
+          fi
+          fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
           fetch_source tryfun-build 7297b6d8cd93a1f53926a7c4b81c66f6126927fa build-110
           fetch_source tryfun-build 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6 build-original
           fetch_source tryfun-build 4efed826a3fc01dbfb192255a56c2efaed4a6e3e build-sr1
@@ -73,6 +92,8 @@ jobs:
           echo 'PASS: source checkout'
 
       - name: Bootstrap dependencies and run focused tests
+        env:
+          PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
         run: |
           set -euo pipefail
           umask 077
@@ -185,6 +206,125 @@ jobs:
             exit 1
           fi
           echo 'PASS: required test reports and budget metrics'
+
+          if [[ "$PUBLISH_TEST_IMAGE" == true ]]; then
+            run_maven test-image-package chatbot -nsu -pl tryfun-chatbot-server -am \
+              "${shared_versions[@]}" -DskipTests package
+            zip=chatbot/tryfun-chatbot-server/target/tryfun-chatbot-server.zip
+            if ! (
+              python3 chatbot/tools/verify-chat-memory-package.py "$zip" &&
+              unzip -q "$zip" -d image-context
+            ) >"$work/package.log" 2>&1; then
+              echo 'FAIL: package verification' >&2
+              exit 1
+            fi
+            zip_hash=$(sha256sum <"$zip")
+            printf '%s\n' "${zip_hash%% *}" >zip-sha256
+            echo 'PASS: package verification'
+          fi
+
+      - name: Pull the private Java 8 base and build the TEST image
+        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          IMAGE_REPOSITORY: ${{ vars.CHATBOT_TEST_IMAGE_REPOSITORY }}
+          BASE_IMAGE: ${{ vars.CHATBOT_TEST_BASE_IMAGE }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          component='[a-z0-9]+([._-][a-z0-9]+)*'
+          repository="^ccr\.ccs\.tencentyun\.com/$component/$component"
+          if [[ "$REGISTRY_HOST" != ccr.ccs.tencentyun.com ||
+                ! "$IMAGE_REPOSITORY" =~ ${repository}$ ||
+                ! "$BASE_IMAGE" =~ ${repository}:j8$ ||
+                "$IMAGE_REPOSITORY" == "${BASE_IMAGE%:j8}" ]]; then
+            echo 'FAIL: registry configuration' >&2
+            exit 1
+          fi
+          printf '%s\n' "$REGISTRY_HOST" >registry-host
+          printf '%s\n' "$IMAGE_REPOSITORY" >image-repository
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$PWD/docker-auth.XXXXXX")
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          if ! (
+            [[ -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]] &&
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              docker login "$REGISTRY_HOST" --username "$REGISTRY_USER" --password-stdin &&
+            unset REGISTRY_TOKEN &&
+            docker pull --platform linux/amd64 "$BASE_IMAGE"
+          ) >base-pull.log 2>&1; then
+            echo 'FAIL: private base image pull' >&2
+            exit 1
+          fi
+          base_digest=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' base-pull.log)
+          if [[ ! "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'FAIL: base image digest' >&2
+            exit 1
+          fi
+          printf '%s\n' "$base_digest" >base-digest
+          echo 'PASS: private base image pull'
+
+          # BuildKit can resolve the pinned manifest remotely. Keep the authenticated
+          # Docker config available to Buildx, outside the build context.
+          unset REGISTRY_TOKEN
+          image="$IMAGE_REPOSITORY:test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+          if ! (
+            shopt -s nullglob
+            jars=(image-context/tryfun-chatbot-server-*.jar)
+            IFS= read -r from <image-context/Dockerfile &&
+            [[ "$from" == "FROM $BASE_IMAGE" ]] &&
+            {
+              printf 'FROM %s@%s\n' "${BASE_IMAGE%:j8}" "$base_digest" &&
+              tail -n +2 image-context/Dockerfile
+            } >Dockerfile.pinned &&
+            [[ "${#jars[@]}" == 1 ]] &&
+            version="${jars[0]##*/tryfun-chatbot-server-}" &&
+            docker buildx build --load --platform linux/amd64 --network=none \
+              --provenance=false --sbom=false --tag "$image" \
+              --file Dockerfile.pinned \
+              --build-arg SERVICE_CODE=tryfun-chatbot-server \
+              --build-arg "VERSION=${version%.jar}" image-context
+          ) >image-build.log 2>&1; then
+            echo 'FAIL: TEST image build' >&2
+            exit 1
+          fi
+          echo 'PASS: TEST image build'
+
+      - name: Push the run-specific TEST image
+        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        env:
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$PWD/docker-auth.XXXXXX")
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          tag="test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+          registry_host=$(<registry-host)
+          image="$(<image-repository):$tag"
+          if ! {
+            [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" == 1 ]] &&
+            [[ -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]] &&
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin &&
+            unset REGISTRY_TOKEN
+          } >image-login.log 2>&1 || ! docker push "$image" >image-push.log 2>&1; then
+            echo 'FAIL: TEST image push' >&2
+            exit 1
+          fi
+          digest=$(sed -nE "s/^$tag: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p" image-push.log)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'FAIL: TEST image digest' >&2
+            exit 1
+          fi
+          printf 'IMAGE_DIGEST=%s\nBASE_IMAGE_DIGEST=%s\nZIP_SHA256=%s\n' \
+            "$digest" "$(<base-digest)" "$(<zip-sha256)"
 
       - name: Clean ephemeral workspace
         if: always()
