@@ -2,31 +2,81 @@ name: Chat TEST Auth Gate
 
 on:
   workflow_dispatch:
+    inputs:
+      phase:
+        description: TEST gate phase
+        type: choice
+        options:
+          - auth
+          - smoke-first
+          - smoke-rest
+        default: auth
+      ticket:
+        description: Random binding ID (32 lowercase hex digits, required for smoke)
+        type: string
 
 permissions: {}
 
 jobs:
-  auth:
+  gate:
     if: >-
       github.repository == 'Lovappen/tryjoy-public-ci' &&
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' &&
-      github.event.repository.fork == false
+      github.event.repository.fork == false &&
+      (inputs.phase == 'auth' ||
+        ((inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest') &&
+          github.actor == 'LincolnTryJoy' &&
+          github.triggering_actor == 'LincolnTryJoy' &&
+          github.run_attempt == '1'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ inputs.phase == 'auth' && 5 || 25 }}
     environment: chat-budget-test
+    concurrency:
+      group: chat-budget-test-gate
+      cancel-in-progress: false
+    env:
+      PHASE: ${{ inputs.phase }}
     defaults:
       run:
         shell: bash
     steps:
       - name: Check execution policy
+        id: policy
         env:
           RUN_DEBUG: ${{ runner.debug }}
+          GATE_RUNNER_KIND: ${{ runner.environment }}
         run: |
           if [[ -n "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]; then
             echo DEBUG_REJECTED
             exit 1
           fi
+          if [[ "$GATE_RUNNER_KIND" != github-hosted ]]; then
+            echo RUNNER_REJECTED
+            exit 1
+          fi
+          case "$PHASE" in
+            auth) exit 0 ;;
+            smoke-first|smoke-rest) ;;
+            *) echo PHASE_REJECTED; exit 1 ;;
+          esac
+          if ! ticket=$(/usr/bin/python3 - 2>/dev/null <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              ticket = json.load(event).get("inputs", {}).get("ticket")
+          if not isinstance(ticket, str) or re.fullmatch(r"[0-9a-f]{32}", ticket) is None:
+              sys.exit(1)
+          print(ticket)
+          PY
+          ); then
+            echo TICKET_REJECTED
+            exit 1
+          fi
+          printf 'ticket=%s\n' "$ticket" >> "$GITHUB_OUTPUT"
 
       - name: Prepare system Python dependency
         run: |
@@ -47,6 +97,9 @@ jobs:
           set -euo pipefail
           umask 077
           chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3
+          if [[ "$PHASE" != auth ]]; then
+            chatbot_sha=9816764ee5ec0398545fb863e6828a97cd9a4570
+          fi
           parent_sha=e2b0a9e21c5e5645dd912fe44cdedb7ab4642dbb
           work="$RUNNER_TEMP/chat-test-gate"
 
@@ -80,13 +133,20 @@ jobs:
 
           (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/verify.py" >verify.py) 2>/dev/null ||
             fail CHATBOT_FILE_FAILED
+          if [[ "$PHASE" != auth ]]; then
+            (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/smoke.py" >smoke.py) 2>/dev/null ||
+              fail SMOKE_FILE_FAILED
+          fi
           (git --git-dir=parent.git show "$parent_sha:tools/test-api/request_headers.py" \
             >parent/tools/test-api/request_headers.py) 2>/dev/null || fail PARENT_FILE_FAILED
           rm -rf -- chatbot.git parent.git 2>/dev/null || fail SOURCE_CLEANUP_FAILED
 
-      - name: Verify TEST authentication
+      - name: Run TEST gate
         env:
           TRYFUN_CHAT_TEST_TOKEN: ${{ secrets.TRYFUN_CHAT_TEST_TOKEN }}
+          CHAT_SMOKE_APPROVAL: ${{ inputs.phase != 'auth' && secrets.CHAT_SMOKE_APPROVAL || '' }}
+          GATE_TICKET: ${{ steps.policy.outputs.ticket }}
+          GATE_RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
           umask 077
@@ -99,10 +159,20 @@ jobs:
             exit 1
           fi
           export TRYFUN_PARENT_DIR="$PWD/parent"
+          export TMPDIR="$PWD"
 
           status=0
-          (timeout --kill-after=5s 90s /usr/bin/python3 verify.py --phase auth >gate.stdout) 2>/dev/null ||
-            status=$?
+          if [[ "$PHASE" == auth ]]; then
+            (timeout --kill-after=5s 90s /usr/bin/python3 verify.py --phase auth >gate.stdout) 2>/dev/null ||
+              status=$?
+          else
+            if [[ -z "$CHAT_SMOKE_APPROVAL" ]]; then
+              echo SMOKE_APPROVAL_MISSING
+              exit 1
+            fi
+            (timeout --kill-after=5s 23m /usr/bin/python3 smoke.py --phase "$PHASE" >gate.stdout) 2>/dev/null ||
+              status=$?
+          fi
           case "$status" in
             124) echo AUTH_TIMEOUT ;;
             137) echo AUTH_TERMINATED ;;
@@ -130,7 +200,7 @@ jobs:
             echo AUTH_SUCCESS_CODE_MISMATCH
             exit 1
           fi
-          echo AUTH_PASSED
+          echo GATE_PASSED
 
       - name: Clean up private files
         if: ${{ always() }}
