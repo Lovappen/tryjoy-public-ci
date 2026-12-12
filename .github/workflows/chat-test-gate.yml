@@ -10,9 +10,11 @@ on:
           - auth
           - smoke-first
           - smoke-rest
+          - full
+          - recover
         default: auth
       ticket:
-        description: Random binding ID (32 lowercase hex digits, required for smoke)
+        description: Random binding ID (32 lowercase hex digits, required for non-auth phases)
         type: string
 
 permissions: {}
@@ -25,12 +27,13 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.fork == false &&
       (inputs.phase == 'auth' ||
-        ((inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest') &&
+        ((inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest' ||
+          inputs.phase == 'full' || inputs.phase == 'recover') &&
           github.actor == 'LincolnTryJoy' &&
           github.triggering_actor == 'LincolnTryJoy' &&
           github.run_attempt == '1'))
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.phase == 'auth' && 5 || 25 }}
+    timeout-minutes: ${{ inputs.phase == 'full' && 350 || inputs.phase == 'auth' && 5 || 25 }}
     environment: chat-budget-test
     concurrency:
       group: chat-budget-test-gate
@@ -57,7 +60,7 @@ jobs:
           fi
           case "$PHASE" in
             auth) exit 0 ;;
-            smoke-first|smoke-rest) ;;
+            smoke-first|smoke-rest|full|recover) ;;
             *) echo PHASE_REJECTED; exit 1 ;;
           esac
           if ! ticket=$(/usr/bin/python3 - 2>/dev/null <<'PY'
@@ -96,10 +99,11 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3
-          if [[ "$PHASE" != auth ]]; then
-            chatbot_sha=9816764ee5ec0398545fb863e6828a97cd9a4570
-          fi
+          case "$PHASE" in
+            auth) chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3 ;;
+            smoke-first|smoke-rest) chatbot_sha=9816764ee5ec0398545fb863e6828a97cd9a4570 ;;
+            full|recover) chatbot_sha=690ff9827d2fd05868362fb30ca43e5a74b2f9e8 ;;
+          esac
           parent_sha=e2b0a9e21c5e5645dd912fe44cdedb7ab4642dbb
           work="$RUNNER_TEMP/chat-test-gate"
 
@@ -137,6 +141,10 @@ jobs:
             (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/smoke.py" >smoke.py) 2>/dev/null ||
               fail SMOKE_FILE_FAILED
           fi
+          if [[ "$PHASE" == full || "$PHASE" == recover ]]; then
+            (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/long.py" >long.py) 2>/dev/null ||
+              fail LONG_FILE_FAILED
+          fi
           (git --git-dir=parent.git show "$parent_sha:tools/test-api/request_headers.py" \
             >parent/tools/test-api/request_headers.py) 2>/dev/null || fail PARENT_FILE_FAILED
           rm -rf -- chatbot.git parent.git 2>/dev/null || fail SOURCE_CLEANUP_FAILED
@@ -144,7 +152,8 @@ jobs:
       - name: Run TEST gate
         env:
           TRYFUN_CHAT_TEST_TOKEN: ${{ secrets.TRYFUN_CHAT_TEST_TOKEN }}
-          CHAT_SMOKE_APPROVAL: ${{ inputs.phase != 'auth' && secrets.CHAT_SMOKE_APPROVAL || '' }}
+          CHAT_SMOKE_APPROVAL: ${{ (inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest') && secrets.CHAT_SMOKE_APPROVAL || '' }}
+          CHAT_LONG_APPROVAL: ${{ (inputs.phase == 'full' || inputs.phase == 'recover') && secrets.CHAT_LONG_APPROVAL || '' }}
           GATE_TICKET: ${{ steps.policy.outputs.ticket }}
           GATE_RUNNER_KIND: ${{ runner.environment }}
         run: |
@@ -161,18 +170,36 @@ jobs:
           export TRYFUN_PARENT_DIR="$PWD/parent"
           export TMPDIR="$PWD"
 
+          case "$PHASE" in
+            auth)
+              script=verify.py
+              limit=90s
+              ;;
+            smoke-first|smoke-rest)
+              if [[ -z "$CHAT_SMOKE_APPROVAL" ]]; then
+                echo SMOKE_APPROVAL_MISSING
+                exit 1
+              fi
+              script=smoke.py
+              limit=23m
+              ;;
+            full|recover)
+              if [[ -z "$CHAT_LONG_APPROVAL" ]]; then
+                echo LONG_APPROVAL_MISSING
+                exit 1
+              fi
+              script=long.py
+              limit=23m
+              if [[ "$PHASE" == full ]]; then
+                limit=340m
+              fi
+              ;;
+            *) echo PHASE_REJECTED; exit 1 ;;
+          esac
+
           status=0
-          if [[ "$PHASE" == auth ]]; then
-            (timeout --kill-after=5s 90s /usr/bin/python3 verify.py --phase auth >gate.stdout) 2>/dev/null ||
-              status=$?
-          else
-            if [[ -z "$CHAT_SMOKE_APPROVAL" ]]; then
-              echo SMOKE_APPROVAL_MISSING
-              exit 1
-            fi
-            (timeout --kill-after=5s 23m /usr/bin/python3 smoke.py --phase "$PHASE" >gate.stdout) 2>/dev/null ||
-              status=$?
-          fi
+          (timeout --kill-after=5s "$limit" /usr/bin/python3 "$script" --phase "$PHASE" >gate.stdout) 2>/dev/null ||
+            status=$?
           case "$status" in
             124) echo AUTH_TIMEOUT ;;
             137) echo AUTH_TERMINATED ;;
