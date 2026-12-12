@@ -1,0 +1,141 @@
+name: Chat TEST Auth Gate
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  auth:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: chat-budget-test
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check execution policy
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          if [[ -n "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo DEBUG_REJECTED
+            exit 1
+          fi
+
+      - name: Prepare system Python dependency
+        run: |
+          if /usr/bin/python3 -c 'import cryptography' >/dev/null 2>&1; then
+            exit 0
+          fi
+          if ! (sudo -n apt-get update -qq &&
+                sudo -n apt-get install -y -qq --no-install-recommends python3-cryptography &&
+                /usr/bin/python3 -c 'import cryptography') >/dev/null 2>&1; then
+            echo PYTHON_DEPENDENCY_MISSING
+            exit 1
+          fi
+
+      - name: Retrieve pinned files
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3
+          parent_sha=e2b0a9e21c5e5645dd912fe44cdedb7ab4642dbb
+          work="$RUNNER_TEMP/chat-test-gate"
+
+          fail() {
+            echo "$1"
+            exit 1
+          }
+
+          [[ "$chatbot_sha" =~ ^[0-9a-f]{40}$ ]] || fail CHATBOT_PIN_MISSING_OR_INVALID
+          [[ -n "$SOURCE_TOKEN" ]] || fail SOURCE_TOKEN_MISSING
+          mkdir -m 0700 -- "$work" 2>/dev/null || fail PRIVATE_DIRECTORY_FAILED
+          cd "$work" 2>/dev/null || fail PRIVATE_DIRECTORY_FAILED
+          mkdir -p parent/tools/test-api 2>/dev/null || fail PRIVATE_DIRECTORY_FAILED
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
+          unset SOURCE_TOKEN
+
+          fetch_commit() {
+            local repo="$1" sha="$2" directory="$3"
+            git init --bare --quiet "$directory" &&
+              git --git-dir="$directory" -c credential.helper= -c http.sslVerify=true \
+                -c http.followRedirects=false -c http.extraHeader="Authorization: Basic $auth" \
+                fetch --quiet --depth=1 --no-tags "https://github.com/Lovappen/$repo.git" "$sha" &&
+              [[ "$(git --git-dir="$directory" rev-parse FETCH_HEAD)" == "$sha" ]]
+          }
+
+          fetch_commit tryfun-chatbot "$chatbot_sha" chatbot.git >/dev/null 2>&1 ||
+            fail CHATBOT_FETCH_FAILED
+          fetch_commit tryfun-parent "$parent_sha" parent.git >/dev/null 2>&1 ||
+            fail PARENT_FETCH_FAILED
+          unset auth
+
+          (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/verify.py" >verify.py) 2>/dev/null ||
+            fail CHATBOT_FILE_FAILED
+          (git --git-dir=parent.git show "$parent_sha:tools/test-api/request_headers.py" \
+            >parent/tools/test-api/request_headers.py) 2>/dev/null || fail PARENT_FILE_FAILED
+          rm -rf -- chatbot.git parent.git 2>/dev/null || fail SOURCE_CLEANUP_FAILED
+
+      - name: Verify TEST authentication
+        env:
+          TRYFUN_CHAT_TEST_TOKEN: ${{ secrets.TRYFUN_CHAT_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$TRYFUN_CHAT_TEST_TOKEN" ]]; then
+            echo TEST_TOKEN_MISSING
+            exit 1
+          fi
+          if ! cd "$RUNNER_TEMP/chat-test-gate" 2>/dev/null; then
+            echo PRIVATE_DIRECTORY_FAILED
+            exit 1
+          fi
+          export TRYFUN_PARENT_DIR="$PWD/parent"
+
+          status=0
+          (timeout --kill-after=5s 90s /usr/bin/python3 verify.py --phase auth >gate.stdout) 2>/dev/null ||
+            status=$?
+          case "$status" in
+            124) echo AUTH_TIMEOUT ;;
+            137) echo AUTH_TERMINATED ;;
+            0) ;;
+            *) echo AUTH_FAILED ;;
+          esac
+          if ! result=$(/usr/bin/python3 - 2>/dev/null <<'PY'
+          import re
+          import sys
+
+          with open("gate.stdout", "rb") as output:
+              result = output.read(17)
+          if re.fullmatch(rb"GATE_RESULT [0-9]{1,3}\n?", result) is None:
+              sys.exit(1)
+          print(result.decode("ascii").rstrip("\n"))
+          PY
+          ); then
+            echo AUTH_OUTPUT_REJECTED
+            exit 1
+          fi
+          printf '%s\n' "$result"
+
+          [[ "$status" == 0 ]] || exit 1
+          if [[ "$result" != 'GATE_RESULT 0' ]]; then
+            echo AUTH_SUCCESS_CODE_MISMATCH
+            exit 1
+          fi
+          echo AUTH_PASSED
+
+      - name: Clean up private files
+        if: ${{ always() }}
+        run: |
+          if ! rm -rf -- "$RUNNER_TEMP/chat-test-gate" 2>/dev/null; then
+            echo PRIVATE_CLEANUP_FAILED
+            exit 1
+          fi
