@@ -832,59 +832,107 @@ jobs:
             capsule_hash=$(sha256sum <handoff.zip)
             capsule_digest="sha256:${capsule_hash%% *}"
 
-            stage=CAPSULE_PUT
-            pushed_digest=$(timeout --kill-after=5s 5m regctl blob put "$repository" \
-              --digest "$capsule_digest" <handoff.zip)
-            [[ "$pushed_digest" == "$capsule_digest" ]]
+            stage=TRANSPORT_LAYOUT
+            manifest_type=application/vnd.docker.distribution.manifest.v2+json
+            python3 - "$manifest_type" <<'PYTHON'
+          import gzip
+          import hashlib
+          import json
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import Path
 
-            stage=CAPSULE_READBACK
-            # Inspect only the pinned client's first error line, before any response body.
-            http_error='^(failed to get blob[^[:cntrl:]]*: )?request failed: [^[]*\[http ([1-5][0-9]{2})\]:'
-            for attempt in 1 2 3; do
-              if timeout --kill-after=5s 30s regctl blob get "$repository" "$capsule_digest" \
-                   --format raw-body >relay-readback.zip 2>relay-readback.err; then
-                break
+          def digest(path):
+              with path.open("rb") as stream:
+                  return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+          def descriptor(path, media_type):
+              return {"mediaType": media_type, "size": path.stat().st_size, "digest": digest(path)}
+
+          def write_json(path, value):
+              path.write_bytes(json.dumps(value, separators=(",", ":")).encode("ascii"))
+
+          capsule = Path("handoff.zip")
+          raw_layer = Path("relay-layer.tar")
+          layer = Path("relay-layer.tar.gz")
+          config = Path("relay-config.json")
+          member = tarfile.TarInfo("handoff.zip")
+          member.size = capsule.stat().st_size
+          member.mode = 0o644
+          with tarfile.open(raw_layer, "x", format=tarfile.USTAR_FORMAT) as archive, capsule.open("rb") as source:
+              archive.addfile(member, source)
+          with raw_layer.open("rb") as source, layer.open("xb") as output:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
+                  shutil.copyfileobj(source, compressed)
+          write_json(config, {
+              "architecture": "amd64", "os": "linux", "config": {},
+              "rootfs": {"type": "layers", "diff_ids": [digest(raw_layer)]},
+          })
+          raw_layer.unlink()
+          write_json(Path("relay-manifest.json"), {
+              "schemaVersion": 2, "mediaType": sys.argv[1],
+              "config": descriptor(config, "application/vnd.docker.container.image.v1+json"),
+              "layers": [descriptor(layer, "application/vnd.docker.image.rootfs.diff.tar.gzip")],
+          })
+          PYTHON
+            manifest_hash=$(sha256sum <relay-manifest.json)
+            transport_digest="sha256:${manifest_hash%% *}"
+            [[ "$transport_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            transport_manifest_size=$(stat -c '%s' -- relay-manifest.json)
+            transport_ref="$repository@$transport_digest"
+
+            transport_failure() {
+              local phase="$1" rc="$2" log="$3" reason
+              if [[ "$rc" == 124 || "$rc" == 137 ]] ||
+                 LC_ALL=C grep -Eiq 'i/o timeout|TLS handshake timeout|context deadline exceeded|connection timed out' "$log"; then
+                reason=TIMEOUT
+              elif LC_ALL=C grep -Eiq 'failed to load.*(config|cred)|error getting credentials|credential helper|invalid.*(registry|config)|x509:|tls:' "$log"; then
+                reason=CONFIG
+              elif LC_ALL=C grep -Eiq '\[http (401|403)\]|unauthorized|forbidden|authentication required|access denied|insufficient.scope|no basic auth credentials|(^|[[:space:]])denied:' "$log"; then
+                reason=AUTH
+              elif LC_ALL=C grep -Eiq '\[http 404\]|manifest unknown|manifest_unknown' "$log"; then
+                reason=NOT_FOUND
               else
-                readback_rc=$?
+                reason=OTHER
               fi
-              readback_error=''
-              IFS= read -r readback_error <relay-readback.err || true
-              readback_reason=OTHER
-              if [[ "$readback_rc" == 124 || "$readback_rc" == 137 ]]; then
-                readback_reason=TIMEOUT
-              elif [[ "${readback_error,,}" =~ $http_error ]]; then
-                case "${BASH_REMATCH[2]}" in
-                  401|403) readback_reason=AUTH ;;
-                  404) readback_reason=NOT_FOUND ;;
-                  429) readback_reason=HTTP_429 ;;
-                  5[0-9][0-9]) readback_reason=HTTP_5XX ;;
-                esac
-                case "$readback_reason" in
-                  NOT_FOUND|HTTP_429|HTTP_5XX)
-                    if (( attempt < 3 )); then
-                      sleep "$attempt"
-                      continue
-                    fi
-                    ;;
-                esac
-              else
-                case "${readback_error,,}" in
-                  *timeout*|*'deadline exceeded'*|*'timed out'*) readback_reason=TIMEOUT ;;
-                  *unauthorized*|*forbidden*|*authentication*|*'access denied'*|*credential*)
-                    readback_reason=AUTH ;;
-                esac
-              fi
-              printf 'FAIL: RELAY_CAPSULE_READBACK_%s\n' "$readback_reason" >&3
+              printf 'FAIL: RELAY_%s_%s\n' "$phase" "$reason" >&3
               exit 1
+            }
+
+            stage=TRANSPORT_COPY
+            for blob in relay-config.json relay-layer.tar.gz; do
+              blob_hash=$(sha256sum <"$blob")
+              blob_digest="sha256:${blob_hash%% *}"
+              if uploaded=$(timeout --kill-after=5s 60s regctl blob put "$repository" \
+                   --digest "$blob_digest" <"$blob" 2>relay-copy.err); then
+                [[ "$uploaded" == "$blob_digest" ]]
+              else
+                transport_failure TRANSPORT_COPY "$?" relay-copy.err
+              fi
             done
-            stage=CAPSULE_READBACK_INTEGRITY
-            [[ "$(stat -c '%s' -- relay-readback.zip)" == "$capsule_bytes" ]]
-            printf '%s  relay-readback.zip\n' "${capsule_digest#sha256:}" | sha256sum --check --status
-            cmp -s -- handoff.zip relay-readback.zip
+            if uploaded=$(timeout --kill-after=5s 60s regctl manifest put "$transport_ref" \
+                 --by-digest --content-type "$manifest_type" \
+                 <relay-manifest.json 2>relay-copy.err); then
+              [[ "$uploaded" == "$transport_digest" ]]
+            else
+              transport_failure TRANSPORT_COPY "$?" relay-copy.err
+            fi
+
+            stage=TRANSPORT_READBACK
+            if timeout --kill-after=5s 60s regctl manifest get "$transport_ref" --format raw-body \
+                 >relay-transport-manifest.json 2>relay-transport-readback.err; then
+              stage=TRANSPORT_READBACK_INTEGRITY
+              [[ "$(stat -c '%s' -- relay-transport-manifest.json)" == "$transport_manifest_size" ]]
+              printf '%s  relay-transport-manifest.json\n' "${transport_digest#sha256:}" | sha256sum --check --status
+              cmp -s -- relay-manifest.json relay-transport-manifest.json
+            else
+              transport_failure TRANSPORT_READBACK "$?" relay-transport-readback.err
+            fi
 
             stage=CAPSULE_VERIFY
             if ! timeout --kill-after=5s 10m python3 receive-transfer.py --verify-only "$repository" \
-                  "$GITHUB_RUN_ID" "$TEST_CHATBOT_SHA" "$capsule_digest" "$target_digest" \
+                  "$GITHUB_RUN_ID" "$TEST_CHATBOT_SHA" "$capsule_digest" "$target_digest" "$transport_digest" \
                   >relay-verify.out; then
               printf '%s\n' 'FAIL: RELAY_CAPSULE_VERIFY' >&3
               failure_pattern='^TRANSFER_FAILED stage=([A-Z_]{1,48})( (code|reason)=([A-Z0-9_]{1,32}))?$'
@@ -896,7 +944,9 @@ jobs:
                   ARGUMENTS|CONTEXT|CAPSULE_GET|CAPSULE_DIGEST|CAPSULE_ZIP|CAPSULE_METADATA|\
                   CAPSULE_PATCH_DIGEST|CAPSULE_MANIFEST|CAPSULE_CONFIG|BASE_MANIFEST_GET|BASE_MANIFEST|\
                   BASE_CONFIG_GET|BASE_CONFIG|PARENTS|BASE_LAYER_GET|SEED|RESTORE|TAG_HEAD|TARGET_LAYER_HEAD|\
-                  REGISTRY_PREFLIGHT|CAPSULE|BASELINE)
+                  REGISTRY_PREFLIGHT|CAPSULE|BASELINE|TRANSPORT_MANIFEST_GET|TRANSPORT_MANIFEST|\
+                  TRANSPORT_CONFIG_GET|TRANSPORT_CONFIG|TRANSPORT_LAYER_GET|TRANSPORT_LAYER|\
+                  TRANSPORT_TAR|TRANSPORT_CAPSULE|TRANSPORT_ZIP|TRANSPORT_DIGEST|TRANSPORT_COPY|TRANSPORT_LAYOUT)
                     case "$verify_reason" in
                       '') printf 'TRANSFER_FAILED stage=%s\n' "$verify_stage" >&3 ;;
                       AUTH|AUTH_401|AUTH_403|HTTP_1XX|HTTP_2XX|HTTP_3XX|HTTP_4XX|HTTP_404|HTTP_429|HTTP_5XX|\
@@ -911,7 +961,8 @@ jobs:
               fi
               exit 1
             fi
-            printf '%s\n' "${receipt[@]}" "CAPSULE_DIGEST=$capsule_digest" >&3
+            printf '%s\n' "${receipt[@]}" "CAPSULE_DIGEST=$capsule_digest" \
+              "TRANSPORT_DIGEST=$transport_digest" >&3
           ) 3>&1 >relay-private.log 2>&1
 
       - name: Clean ephemeral workspace
