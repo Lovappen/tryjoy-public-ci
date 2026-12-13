@@ -12,6 +12,7 @@ on:
           - smoke-rest
           - full
           - recover
+          - reprobe
         default: auth
       ticket:
         description: Random binding ID (32 lowercase hex digits, required for non-auth phases)
@@ -28,7 +29,7 @@ jobs:
       github.event.repository.fork == false &&
       (inputs.phase == 'auth' ||
         ((inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest' ||
-          inputs.phase == 'full' || inputs.phase == 'recover') &&
+          inputs.phase == 'full' || inputs.phase == 'recover' || inputs.phase == 'reprobe') &&
           github.actor == 'LincolnTryJoy' &&
           github.triggering_actor == 'LincolnTryJoy' &&
           github.run_attempt == '1'))
@@ -40,6 +41,8 @@ jobs:
       cancel-in-progress: false
     env:
       PHASE: ${{ inputs.phase }}
+      REPROBE_CHATBOT_SHA: b55ceca381858e866fb8f6dd2cab636166199998
+      REPROBE_CHATBOT_TREE: 74b75c339bd2822260fcf871b5417cf9eac589dd
     defaults:
       run:
         shell: bash
@@ -61,6 +64,13 @@ jobs:
           case "$PHASE" in
             auth) exit 0 ;;
             smoke-first|smoke-rest|full|recover) ;;
+            reprobe)
+              if [[ ! "$REPROBE_CHATBOT_SHA" =~ ^[0-9a-f]{40}$ ||
+                    ! "$REPROBE_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+                echo REPROBE_PIN_MISSING_OR_INVALID
+                exit 1
+              fi
+              ;;
             *) echo PHASE_REJECTED; exit 1 ;;
           esac
           if ! ticket=$(/usr/bin/python3 - 2>/dev/null <<'PY'
@@ -102,7 +112,8 @@ jobs:
           case "$PHASE" in
             auth) chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3 ;;
             smoke-first|smoke-rest) chatbot_sha=9816764ee5ec0398545fb863e6828a97cd9a4570 ;;
-            full|recover) chatbot_sha=690ff9827d2fd05868362fb30ca43e5a74b2f9e8 ;;
+            full|recover) chatbot_sha=a0f7354a351a5d7bcd24f1e66a251b3ec2d4cf19 ;;
+            reprobe) chatbot_sha="$REPROBE_CHATBOT_SHA" ;;
           esac
           parent_sha=e2b0a9e21c5e5645dd912fe44cdedb7ab4642dbb
           work="$RUNNER_TEMP/chat-test-gate"
@@ -131,6 +142,10 @@ jobs:
 
           fetch_commit tryfun-chatbot "$chatbot_sha" chatbot.git >/dev/null 2>&1 ||
             fail CHATBOT_FETCH_FAILED
+          if [[ "$PHASE" == reprobe ]] &&
+             [[ "$(git --git-dir=chatbot.git rev-parse 'FETCH_HEAD^{tree}' 2>/dev/null)" != "$REPROBE_CHATBOT_TREE" ]]; then
+            fail REPROBE_TREE_MISMATCH
+          fi
           fetch_commit tryfun-parent "$parent_sha" parent.git >/dev/null 2>&1 ||
             fail PARENT_FETCH_FAILED
           unset auth
@@ -141,7 +156,7 @@ jobs:
             (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/smoke.py" >smoke.py) 2>/dev/null ||
               fail SMOKE_FILE_FAILED
           fi
-          if [[ "$PHASE" == full || "$PHASE" == recover ]]; then
+          if [[ "$PHASE" == full || "$PHASE" == recover || "$PHASE" == reprobe ]]; then
             (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/long.py" >long.py) 2>/dev/null ||
               fail LONG_FILE_FAILED
           fi
@@ -153,7 +168,7 @@ jobs:
         env:
           TRYFUN_CHAT_TEST_TOKEN: ${{ secrets.TRYFUN_CHAT_TEST_TOKEN }}
           CHAT_SMOKE_APPROVAL: ${{ (inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest') && secrets.CHAT_SMOKE_APPROVAL || '' }}
-          CHAT_LONG_APPROVAL: ${{ (inputs.phase == 'full' || inputs.phase == 'recover') && secrets.CHAT_LONG_APPROVAL || '' }}
+          CHAT_LONG_APPROVAL: ${{ (inputs.phase == 'full' || inputs.phase == 'recover' || inputs.phase == 'reprobe') && secrets.CHAT_LONG_APPROVAL || '' }}
           GATE_TICKET: ${{ steps.policy.outputs.ticket }}
           GATE_RUNNER_KIND: ${{ runner.environment }}
         run: |
@@ -183,7 +198,7 @@ jobs:
               script=smoke.py
               limit=23m
               ;;
-            full|recover)
+            full|recover|reprobe)
               if [[ -z "$CHAT_LONG_APPROVAL" ]]; then
                 echo LONG_APPROVAL_MISSING
                 exit 1
