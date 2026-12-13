@@ -280,7 +280,35 @@ jobs:
             echo 'PASS: package verification'
           fi
 
-      - name: Buildx publish and verify the run-specific TEST image
+      - name: Download and verify pinned regctl
+        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tool_dir="$RUNNER_TEMP/chat-budget/regctl-tool"
+          if ! mkdir -- "$tool_dir" 2>/dev/null; then
+            echo 'FAIL: REGCTL_SETUP' >&2
+            exit 1
+          fi
+          if ! curl --disable -fsSL --proto '=https' --proto-redir '=https' \
+               --connect-timeout 15 --max-time 90 \
+               'https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64' \
+               -o "$tool_dir/regctl" >/dev/null 2>&1; then
+            echo 'FAIL: REGCTL_DOWNLOAD' >&2
+            exit 1
+          fi
+          if ! (
+            cd "$tool_dir" &&
+            printf '%s  regctl\n' '5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4' |
+              sha256sum --check --status &&
+              chmod 0500 regctl
+          ) >/dev/null 2>&1; then
+            echo 'FAIL: REGCTL_INTEGRITY' >&2
+            exit 1
+          fi
+          echo 'PASS: REGCTL_INTEGRITY'
+
+      - name: Publish and verify the run-specific TEST image in chunks
         if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         env:
           REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
@@ -291,7 +319,10 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          cd "$RUNNER_TEMP/chat-budget"
+          if ! cd "$RUNNER_TEMP/chat-budget" 2>/dev/null; then
+            echo 'FAIL: TCR_PUBLISH_SETUP' >&2
+            exit 1
+          fi
           component='[a-z0-9]+([._-][a-z0-9]+)*'
           repository="^ccr\.ccs\.tencentyun\.com/$component/$component"
           if [[ "$REGISTRY_HOST" != ccr.ccs.tencentyun.com ||
@@ -308,7 +339,7 @@ jobs:
             local rc="$1" log="$2"
             if grep -Eiq \
                  -e 'unauthorized|authentication required|authorization failed|access denied|(^|[[:space:]])denied:' \
-                 -e 'insufficient.scope|incorrect username or password|no basic auth credentials|403[[:space:]]+forbidden' \
+                 -e 'insufficient.scope|incorrect username or password|no basic auth credentials|401[[:space:]]+unauthorized|403[[:space:]]+forbidden|http status( code)?[^[:digit:]]*(401|403)([^[:digit:]]|$)' \
                  "$log"; then
               echo AUTH
             elif [[ "$rc" == 124 ]] ||
@@ -333,16 +364,27 @@ jobs:
             exit 1
           }
 
-          export DOCKER_CONFIG
-          DOCKER_CONFIG=$(mktemp -d "$PWD/docker-auth.XXXXXX")
+          if ! publish_dir=$(mktemp -d "$PWD/chunk-publish.XXXXXX" 2>/dev/null); then
+            echo 'FAIL: TCR_PUBLISH_SETUP' >&2
+            exit 1
+          fi
+          unset DOCKER_AUTH_CONFIG
+          export DOCKER_CONFIG="$publish_dir/docker"
+          export REGCTL_CONFIG="$publish_dir/regctl.json"
+          layout="$publish_dir/layout"
+          regctl="$PWD/regctl-tool/regctl"
           builder="chat-test-${GITHUB_RUN_ID}"
           cleanup_registry() {
             timeout --kill-after=2s 5s docker buildx rm "$builder" >/dev/null 2>&1 || true
             timeout --kill-after=2s 5s env -u REGISTRY_TOKEN \
               docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
-            rm -rf -- "$DOCKER_CONFIG"
+            rm -rf -- "$publish_dir" >/dev/null 2>&1
           }
           trap cleanup_registry EXIT
+          if ! mkdir -- "$DOCKER_CONFIG" 2>/dev/null; then
+            echo 'FAIL: TCR_PUBLISH_SETUP' >&2
+            exit 1
+          fi
           if printf '%s\n' "$REGISTRY_TOKEN" |
                timeout --verbose --kill-after=5s 60s env -u REGISTRY_TOKEN \
                  docker login "$REGISTRY_HOST" --username "$REGISTRY_USER" --password-stdin >registry-login.log 2>&1; then
@@ -384,33 +426,61 @@ jobs:
           else
             fail_transport BUILDX_SETUP "$?" buildx-setup.log
           fi
-          if timeout --verbose --kill-after=5s 18m docker buildx build --builder "$builder" \
-               --platform linux/amd64 --network=none --progress=plain \
+          if timeout --verbose --kill-after=5s 10m docker buildx build --builder "$builder" \
+               --platform linux/amd64 --network=none --progress=plain --no-cache \
                --provenance=false --sbom=false --tag "$image" \
                --file Dockerfile.pinned \
                --build-arg SERVICE_CODE=tryfun-chatbot-server \
                --build-arg "VERSION=${version%.jar}" \
-               --output 'type=image,push=true,oci-mediatypes=false' \
-               --metadata-file buildx-meta.json image-context >buildx-publish.log 2>&1; then
-            echo 'PASS: TCR_BUILDX_PUBLISH'
+               --output "type=oci,tar=false,dest=$layout,oci-mediatypes=false" \
+               image-context >buildx-export.log 2>&1; then
+            echo 'PASS: TCR_BUILDX_EXPORT'
           else
-            rc=$?
-            stage=BUILDX_BUILD
-            if grep -Eiq 'pushing layers|pushing manifest|failed to push' buildx-publish.log; then
-              stage=BUILDX_PUSH
-            fi
-            fail_transport "$stage" "$rc" buildx-publish.log
+            fail_transport BUILDX_EXPORT "$?" buildx-export.log
           fi
 
-          if ! digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' \
-                          buildx-meta.json 2>/dev/null) ||
-             [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo 'FAIL: TCR_BUILDX_DIGEST' >&2
+          if ! digest=$(python3 - "$layout" 2>/dev/null <<'PYTHON'
+          import hashlib
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          layout = Path(sys.argv[1])
+          descriptor, = json.loads((layout / "index.json").read_bytes())["manifests"]
+          digest = descriptor["digest"]
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise ValueError("invalid digest")
+          if descriptor["mediaType"] not in {
+              "application/vnd.docker.distribution.manifest.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+          }:
+              raise ValueError("expected a single image manifest")
+          hex_digest = digest.removeprefix("sha256:")
+          manifest = (layout / "blobs" / "sha256" / hex_digest).read_bytes()
+          if len(manifest) != descriptor["size"] or hashlib.sha256(manifest).hexdigest() != hex_digest:
+              raise ValueError("manifest integrity check failed")
+          print(digest)
+          PYTHON
+          ); then
+            echo 'FAIL: TCR_OCI_DIGEST' >&2
             exit 1
           fi
-          if timeout --verbose --kill-after=5s 60s \
-               docker buildx imagetools inspect "$image" >registry-manifest.log 2>&1; then
-            registry_digest=$(sed -nE 's/^Digest:[[:space:]]+(sha256:[0-9a-f]{64})[[:space:]]*$/\1/p' registry-manifest.log)
+
+          if ! timeout --kill-after=5s 30s "$regctl" registry set "$REGISTRY_HOST" \
+               --blob-chunk 4194304 --blob-max 4194304 >regctl-config.log 2>&1; then
+            echo 'FAIL: TCR_REGCTL_CONFIGURATION' >&2
+            exit 1
+          fi
+          if timeout --verbose --kill-after=5s 15m "$regctl" image copy \
+               "ocidir://$layout@$digest" "$image" >regctl-copy.log 2>&1; then
+            echo 'PASS: TCR_CHUNK_PUSH'
+          else
+            fail_transport CHUNK_PUSH "$?" regctl-copy.log
+          fi
+          if registry_digest=$(timeout --verbose --kill-after=5s 60s \
+               "$regctl" image digest "$image" 2>registry-manifest.log); then
+            :
           else
             fail_transport TAG_LOOKUP "$?" registry-manifest.log
           fi
