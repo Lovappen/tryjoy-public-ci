@@ -12,6 +12,11 @@ on:
         type: boolean
         default: false
 
+      measure_transfer:
+        description: Measure a verified TEST image delta locally without publishing
+        type: boolean
+        default: false
+
 permissions: {}
 
 env:
@@ -36,6 +41,7 @@ jobs:
           RUN_DEBUG: ${{ runner.debug }}
           CHATBOT_SHA: ${{ inputs.chatbot_sha }}
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
+          MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
         run: |
           set -euo pipefail
@@ -45,10 +51,14 @@ jobs:
             echo 'FAIL: execution guard' >&2
             exit 1
           fi
-          if [[ "$PUBLISH_TEST_IMAGE" == true &&
+          if [[ "$PUBLISH_TEST_IMAGE" == true && "$MEASURE_TRANSFER" == true ]]; then
+            echo 'FAIL: TEST image publication and measurement are mutually exclusive' >&2
+            exit 1
+          fi
+          if [[ ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ) &&
                 ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" ||
                   ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
-            echo 'FAIL: TEST publication requires the pinned commit and a new run' >&2
+            echo 'FAIL: TEST image mode requires the pinned commit and a new run' >&2
             exit 1
           fi
           work="$RUNNER_TEMP/chat-budget"
@@ -77,7 +87,7 @@ jobs:
           }
 
           chatbot_tree=''
-          if [[ "$PUBLISH_TEST_IMAGE" == true ]]; then
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ]]; then
             chatbot_tree="$TEST_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
@@ -95,6 +105,7 @@ jobs:
       - name: Bootstrap dependencies and run focused tests
         env:
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
+          MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
         run: |
           set -euo pipefail
           umask 077
@@ -218,7 +229,7 @@ jobs:
             ChatContextBudgetAblationTest
             ChatContextAssemblerQuarantineTest
           )
-          if [[ "$PUBLISH_TEST_IMAGE" == true ]] ||
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ]] ||
              [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
                        -name MemoryEvidenceRankerTest.java -print -quit)" ]]; then
             tests+=(MemoryEvidenceRankerTest)
@@ -264,7 +275,7 @@ jobs:
           fi
           echo 'PASS: required test reports and budget metrics'
 
-          if [[ "$PUBLISH_TEST_IMAGE" == true ]]; then
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ]]; then
             run_maven test-image-package chatbot -nsu -pl tryfun-chatbot-server -am \
               "${shared_versions[@]}" -DskipTests package
             zip=chatbot/tryfun-chatbot-server/target/tryfun-chatbot-server.zip
@@ -281,8 +292,9 @@ jobs:
           fi
 
       - name: Pull the private Java 8 base and build the TEST image
-        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        if: ${{ (inputs.publish_test_image || inputs.measure_transfer) && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         env:
+          MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
           IMAGE_REPOSITORY: ${{ vars.CHATBOT_TEST_IMAGE_REPOSITORY }}
           BASE_IMAGE: ${{ vars.CHATBOT_TEST_BASE_IMAGE }}
@@ -350,8 +362,19 @@ jobs:
           fi
           echo 'PASS: TEST image build'
 
+          if [[ "$MEASURE_TRANSFER" == true ]]; then
+            if timeout --kill-after=5s 5m docker pull --platform linux/amd64 \
+                 "$IMAGE_REPOSITORY@sha256:9755435e36208d67f4c2ffb931a36e73a41251ab21ff9da9d48d483ea9998299" \
+                 >transfer-pull.log 2>&1; then
+              echo 'PASS: transfer baseline pull'
+            else
+              echo 'FAIL: transfer baseline pull' >&2
+              exit 1
+            fi
+          fi
+
       - name: Push the run-specific TEST image
-        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        if: ${{ inputs.publish_test_image && !inputs.measure_transfer && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         env:
           REGISTRY_USER: ${{ vars.TCR_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
@@ -553,6 +576,156 @@ jobs:
           fi
           printf 'IMAGE_DIGEST=%s\nBASE_IMAGE_DIGEST=%s\nZIP_SHA256=%s\n' \
             "$digest" "$(<base-digest)" "$(<zip-sha256)"
+
+      - name: Measure TEST image transfer size without publishing
+        if: ${{ inputs.measure_transfer && !inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          set +e
+          (
+            set -Eeuo pipefail
+            stage=SETUP
+            trap 'printf "FAIL: TRANSFER_%s\n" "$stage" >&3' ERR
+            repository=$(<image-repository)
+            baseline="$repository@sha256:9755435e36208d67f4c2ffb931a36e73a41251ab21ff9da9d48d483ea9998299"
+            candidate="$repository:test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+            mkdir transfer
+            cd transfer
+            for side in baseline candidate; do
+              image="$baseline"
+              if [[ "$side" == candidate ]]; then image="$candidate"; fi
+              stage=IMAGE_INSPECT
+              image_id=$(docker image inspect --format '{{.Id}}' "$image")
+              [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+              docker image inspect --format '{{json .RootFS.Layers}}' "$image_id" >diff-ids.json
+              stage=IMAGE_SAVE
+              timeout --kill-after=5s 5m docker image save --output image.tar "$image_id"
+              stage=LAYER_DIFF_ID
+              python3 - "$side" <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          side = sys.argv[1]
+          diff_ids = json.loads(Path("diff-ids.json").read_bytes())
+
+          def regular_member(archive, name):
+              members = [entry for entry in archive.getmembers() if entry.name == name]
+              if len(members) != 1 or not members[0].isfile():
+                  raise ValueError("missing or ambiguous archive member")
+              return archive.extractfile(members[0])
+
+          with tarfile.open("image.tar", "r:*") as archive:
+              with regular_member(archive, "manifest.json") as source:
+                  manifest, = json.load(source)
+              layers = manifest["Layers"]
+              if not layers or len(layers) != len(diff_ids):
+                  raise ValueError("metadata layer count mismatch")
+              with regular_member(archive, layers[-1]) as source, open(f"{side}.tar", "xb") as target:
+                  if source.peek(2).startswith(b"\x1f\x8b"):
+                      with gzip.GzipFile(fileobj=source) as uncompressed:
+                          shutil.copyfileobj(uncompressed, target)
+                  else:
+                      shutil.copyfileobj(source, target)
+
+          with open(f"{side}.tar", "rb") as source:
+              actual = "sha256:" + hashlib.file_digest(source, "sha256").hexdigest()
+          if actual != diff_ids[-1]:
+              raise ValueError("last layer DiffID mismatch")
+          PY
+              rm -- image.tar diff-ids.json
+              stage=LAYER_JAR
+              python3 - "$side" <<'PY'
+          import re
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import PurePosixPath
+
+          side = sys.argv[1]
+          directory = PurePosixPath("home/webapps/tryfun-chatbot-server")
+          with tarfile.open(f"{side}.tar", "r:") as layer:
+              jar, = [entry for entry in layer
+                      if (path := PurePosixPath(entry.name)).parent == directory
+                      and re.fullmatch(r"tryfun-chatbot-server-.+\.jar", path.name)]
+              if not jar.isfile():
+                  raise ValueError("application JAR must be a regular file")
+              with layer.extractfile(jar) as source, open(f"{side}.jar", "xb") as target:
+                  shutil.copyfileobj(source, target)
+          PY
+              stage=LAYER_GZIP
+              timeout --kill-after=5s 5m gzip --rsyncable -n -1 -c "$side.tar" >"$side.gz"
+              rm -- "$side.tar"
+            done
+
+            stage=PACKAGE_MATCH
+            cmp -s candidate.jar ../image-context/tryfun-chatbot-server-*.jar
+            verify_delta() {
+              local source="$1" target="$2" patch="$3"
+              timeout --kill-after=5s 5m zstd -q -T1 --memory=1GB \
+                --patch-from="$source" "$target" -o "$patch"
+              timeout --kill-after=5s 5m zstd -q -d --memory=1GB \
+                --patch-from="$source" "$patch" -o restored
+              cmp -s "$target" restored
+              [[ "$(sha256sum <"$target")" == "$(sha256sum <restored)" ]]
+              rm -- restored
+            }
+            stage=JAR_DELTA
+            verify_delta baseline.jar candidate.jar delta.zst
+            stage=BLOB_DELTA
+            verify_delta baseline.gz candidate.gz blob-delta.zst
+            stage=METRICS
+
+            python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          def libraries(path):
+              result = {}
+              with ZipFile(path) as archive:
+                  for entry in archive.infolist():
+                      if entry.is_dir() or not entry.filename.startswith("BOOT-INF/lib/"):
+                          continue
+                      if entry.filename in result:
+                          raise ValueError("duplicate dependency entry")
+                      with archive.open(entry) as source:
+                          digest = hashlib.file_digest(source, "sha256").digest()
+                      result[entry.filename] = (entry.file_size, digest)
+              if not result:
+                  raise ValueError("dependencies missing")
+              return result
+
+          before = libraries("baseline.jar")
+          after = libraries("candidate.jar")
+          reused = sum(size for name, (size, digest) in after.items()
+                       if before.get(name) == (size, digest))
+          changed = sum(size for size, _ in after.values()) - reused
+          old_size = Path("baseline.jar").stat().st_size
+          new_size = Path("candidate.jar").stat().st_size
+          delta_size = Path("delta.zst").stat().st_size
+          print(f"TRANSFER_SIZE baseline_jar_bytes={old_size} candidate_jar_bytes={new_size} "
+                f"delta_bytes={delta_size} delta_pct={100 * delta_size / new_size:.2f} "
+                f"lib_reused_bytes={reused} lib_changed_or_added_bytes={changed}")
+          compressed = Path("candidate.gz").stat().st_size
+          patch = Path("blob-delta.zst").stat().st_size
+          print(f"TRANSFER_BLOB compressed_bytes={compressed} patch_bytes={patch} ratio={patch / compressed:.6f}")
+          PY
+          ) 3>&2 >transfer-measure.log 2>&1
+          result=$?
+          set -e
+          if [[ "$result" != 0 ]]; then
+            exit 1
+          fi
+          grep -Ex 'TRANSFER_SIZE baseline_jar_bytes=[0-9]+ candidate_jar_bytes=[0-9]+ delta_bytes=[0-9]+ delta_pct=[0-9]+\.[0-9]{2} lib_reused_bytes=[0-9]+ lib_changed_or_added_bytes=[0-9]+' transfer-measure.log
+          grep -Ex 'TRANSFER_BLOB compressed_bytes=[0-9]+ patch_bytes=[0-9]+ ratio=[0-9]+\.[0-9]{6}' transfer-measure.log
+          echo 'PASS: last-layer DiffIDs and JAR and blob reconstruction cmp and SHA-256'
 
       - name: Clean ephemeral workspace
         if: always()
