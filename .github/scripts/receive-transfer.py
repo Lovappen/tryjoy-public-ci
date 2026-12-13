@@ -8,7 +8,6 @@ import io
 import json
 import os
 import re
-import resource
 import selectors
 import shutil
 import socket
@@ -34,6 +33,8 @@ CAPSULE_LIMIT = 16 * 1024 ** 2
 TRANSPORT_DOC_LIMIT = 64 * 1024
 TRANSPORT_LAYER_LIMIT = CAPSULE_LIMIT + 128 * 1024
 TRANSPORT_TAR_LIMIT = CAPSULE_LIMIT + 64 * 1024
+DOCKER_BASE_SAVE_LIMIT = 4 * 1024 ** 3
+DOCKER_TRANSPORT_SAVE_LIMIT = TRANSPORT_LAYER_LIMIT + 1024 ** 2
 LAYER_LIMIT = 512 * 1024 ** 2
 TAR_LIMIT = 1024 ** 3
 WINDOW_LOG = 30
@@ -79,7 +80,7 @@ def identity(stream, limit, copy_to=None):
             copy_to.write(chunk)
 
 
-def json_object(raw):
+def json_value(raw):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -90,8 +91,12 @@ def json_object(raw):
     def reject_constant(_value):
         raise Rejected()
 
-    result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
-                        parse_constant=reject_constant)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                      parse_constant=reject_constant)
+
+
+def json_object(raw):
+    result = json_value(raw)
     require(isinstance(result, dict))
     return result
 
@@ -161,17 +166,13 @@ def unpack(raw):
 
 
 def command(argv, limit, source=None, destination=None, missing_prefix=None, env=None,
-            timeout=300, file_limit=None):
+            timeout=300):
     """Keep subprocess output bounded and private, including error output."""
     output = io.BytesIO() if destination is None else destination
     errors = bytearray()
     received = 0
     deadline = time.monotonic() + timeout
-    def limit_output_files():
-        resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
-
     with subprocess.Popen(argv, env=env,
-                          preexec_fn=limit_output_files if file_limit is not None else None,
                           stdin=source if source is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
@@ -222,19 +223,9 @@ class Registry:
         # Suppress ordinary regctl warnings at source. Any remaining stderr fails closed.
         return command([self.client, "--verbosity", "error"] + args, limit, env=self.env, **kwargs)
 
-    def get_blob(self, digest, limit, destination=None):
-        return self.call(["blob", "get", self.repo, digest, "--format", "raw-body"], limit,
-                         destination=destination)
-
     def get_manifest(self, digest, limit=CAPSULE_LIMIT):
         return self.call(["manifest", "get", self.repo + "@" + digest, "--format", "raw-body"],
                          limit)
-
-    def copy_transport(self, digest, directory, file_limit):
-        # The source is digest-pinned and prevalidated as one image with no external
-        # descriptors. Do not enable referrers, digest tags, or external layers.
-        self.call(["image", "copy", self.repo + "@" + digest, "ocidir://" + directory + ":transport"],
-                  timeout=120, file_limit=file_limit)
 
     def blob_exists(self, descriptor):
         digest = descriptor["digest"]
@@ -290,7 +281,8 @@ def client_error(stderr):
         return "HTTP_" + chr(status[0]) + "XX"
     if any(marker in line for marker in (
             b"failed to load docker creds", b"error getting credentials", b"authentication",
-            b"failed to get token", b"unauthorized", b"denied", b"credential helper")):
+            b"failed to get token", b"unauthorized", b"denied", b"credential helper",
+            b"no basic auth credentials", b"forbidden")):
         return "AUTH"
     if any(marker in line for marker in (b"digest mismatch", b"unexpected digest", b"digest did not match")):
         return "DIGEST_MISMATCH"
@@ -313,6 +305,8 @@ def not_found(stderr, prefix):
     # The pinned client wraps HTTP failures with the request reference and status.
     expected = (prefix + "request failed: not found [http 404]:").encode("ascii")
     error = bytes(stderr).strip()
+    if error == (prefix + "not found [http 404]").encode("ascii"):
+        return True
     if not error.startswith(expected):
         return False
     body = error[len(expected):].strip()
@@ -388,44 +382,72 @@ def layer_diff_id(stream, expected, output=None):
     require(size > 0 and digest == expected)
 
 
-def check_blob(data, descriptor):
-    require(len(data) == descriptor["size"], "SIZE_MISMATCH")
-    require(hash_bytes(data) == descriptor["digest"], "DIGEST_MISMATCH")
+def archive_member(archive, members, name, limit):
+    member = members.get(name)
+    require(member is not None and member.type in (tarfile.REGTYPE, tarfile.AREGTYPE))
+    require(not member.linkname and not member.issparse())
+    require(bounded_int(member.size, limit), "SIZE_LIMIT")
+    return archive.extractfile(member)
 
 
-def transport_blobs(stage, registry, transport_digest, config, layer):
-    try:
-        stage("TRANSPORT_CONFIG_GET")
-        config_raw = registry.get_blob(config["digest"], config["size"])
-        stage("TRANSPORT_LAYER_GET")
-        layer_raw = registry.get_blob(layer["digest"], layer["size"])
-        return config_raw, layer_raw
-    except Rejected as error:
-        if error.code not in {"HTTP_404", "HTTP_5XX", "CLIENT_ERROR", "CLIENT_FORMAT"}:
-            raise
+def save_layer_diff_id(stream, descriptor, expected, limit, output):
+    magic = stream.read(2)
+    stream.seek(0)
+    if magic == b"\x1f\x8b":
+        digest, size = identity(stream, descriptor["size"])
+        require(size == descriptor["size"], "SIZE_MISMATCH")
+        require(digest == descriptor["digest"], "DIGEST_MISMATCH")
+        stream.seek(0)
+        with gzip.GzipFile(fileobj=stream, mode="rb") as raw:
+            digest, size = identity(raw, limit, output)
+    else:
+        # Legacy Docker saves uncompressed tar. Pull validated the registry blob.
+        digest, size = identity(stream, limit, output)
+    require(size > 0 and digest == expected, "DIGEST_MISMATCH")
 
-    stage("TRANSPORT_COPY")
-    with tempfile.TemporaryDirectory() as work:
-        registry.copy_transport(transport_digest, work,
-                                max(TRANSPORT_DOC_LIMIT, config["size"], layer["size"]))
-        stage("TRANSPORT_LAYOUT")
-        blob_dir = os.path.join(work, "blobs", "sha256")
-        manifest_name = transport_digest[7:]
-        config_name = config["digest"][7:]
-        layer_name = layer["digest"][7:]
-        require(set(os.listdir(blob_dir)) == {manifest_name, config_name, layer_name})
 
-        def read(name, limit):
-            path = os.path.join(blob_dir, name)
-            require(not os.path.islink(path) and os.path.isfile(path))
-            with open(path, "rb") as blob:
-                raw = blob.read(limit + 1)
-            require(len(raw) <= limit, "SIZE_LIMIT")
-            return raw
+def docker_image_layer(stage, repo, digest, config, layers, output, transport=False):
+    label = "TRANSPORT" if transport else "BASE"
+    ref = repo + "@" + digest
+    stage(label + "_PULL")
+    command(["docker", "pull", "--quiet", "--platform", "linux/amd64", ref], 16384)
+    stage(label + "_IMAGE_ID")
+    image_id = command(["docker", "image", "inspect", "--format", "{{.Id}}", ref], 4096).strip()
+    require(re.fullmatch(DIGEST.encode("ascii"), image_id), "DIGEST_FORMAT")
+    require(image_id == config["digest"].encode("ascii"), "DIGEST_MISMATCH")
 
-        require(hash_bytes(read(manifest_name, TRANSPORT_DOC_LIMIT)) == transport_digest,
-                "DIGEST_MISMATCH")
-        return read(config_name, config["size"]), read(layer_name, layer["size"])
+    stage(label + "_SAVE")
+    archive_limit = DOCKER_TRANSPORT_SAVE_LIMIT if transport else DOCKER_BASE_SAVE_LIMIT
+    tar_limit = TRANSPORT_TAR_LIMIT if transport else TAR_LIMIT
+    with tempfile.TemporaryFile() as saved:
+        saved_size = command(["docker", "image", "save", image_id.decode("ascii")], archive_limit,
+                             destination=saved)
+        saved.seek(0)
+        stage(label + "_ARCHIVE")
+        with tarfile.open(fileobj=saved, mode="r:") as archive:
+            members = {}
+            for member in archive:
+                require(len(members) < 4096 and member.name not in members)
+                require(member.offset_data + member.size <= saved_size)
+                members[member.name] = member
+            with archive_member(archive, members, "manifest.json", TRANSPORT_DOC_LIMIT) as source:
+                entries = json_value(source.read())
+            require(isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict))
+            config_name = entries[0].get("Config")
+            config_hex = config["digest"][7:]
+            require(config_name in (config_hex + ".json", "blobs/sha256/" + config_hex))
+            names = entries[0].get("Layers")
+            require(isinstance(names, list) and len(names) == len(layers))
+            require(all(matches(r"(?:blobs/sha256/[0-9a-f]{64}|[0-9a-f]{64}/layer\.tar)", name)
+                        and name in members for name in names))
+
+            stage(label + "_CONFIG")
+            with archive_member(archive, members, config_name, config["size"]) as source:
+                diff_ids = config_diff_ids(source.read(), config, layers, transport=transport)
+            stage(label + "_LAYER")
+            with archive_member(archive, members, names[-1], max(tar_limit, layers[-1]["size"])) as source:
+                save_layer_diff_id(source, layers[-1], diff_ids[-1], tar_limit, output)
+    return diff_ids
 
 
 def transport_capsule(stage, registry, transport_digest, capsule_digest):
@@ -433,16 +455,9 @@ def transport_capsule(stage, registry, transport_digest, capsule_digest):
     raw = registry.get_manifest(transport_digest, TRANSPORT_DOC_LIMIT)
     stage("TRANSPORT_MANIFEST")
     config, layers = read_manifest(raw, transport_digest, transport=True)
-    layer = layers[0]
-    config_raw, layer_raw = transport_blobs(stage, registry, transport_digest, config, layer)
-    stage("TRANSPORT_CONFIG")
-    diff_id, = config_diff_ids(config_raw, config, layers, transport=True)
-    stage("TRANSPORT_LAYER")
-    check_blob(layer_raw, layer)
-    with gzip.GzipFile(fileobj=io.BytesIO(layer_raw), mode="rb") as compressed:
-        raw_tar = compressed.read(TRANSPORT_TAR_LIMIT + 1)
-    require(len(raw_tar) <= TRANSPORT_TAR_LIMIT, "SIZE_LIMIT")
-    require(hash_bytes(raw_tar) == diff_id, "DIGEST_MISMATCH")
+    output = io.BytesIO()
+    docker_image_layer(stage, registry.repo, transport_digest, config, layers, output, transport=True)
+    raw_tar = output.getvalue()
 
     stage("TRANSPORT_TAR")
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as archive:
@@ -516,12 +531,19 @@ def run(stage, args, config_path):
     base_manifest = registry.get_manifest(BASE)
     stage("BASE_MANIFEST")
     base_config, base_layers = read_manifest(base_manifest, BASE)
-    stage("BASE_CONFIG_GET")
-    base_config_raw = registry.get_blob(base_config["digest"], base_config["size"])
-    stage("BASE_CONFIG")
-    base_diff_ids = config_diff_ids(base_config_raw, base_config, base_layers)
-    base_last = base_layers[-1]
-    require(metadata["base_layer_digest"] == base_last["digest"])
+    require(metadata["base_layer_digest"] == base_layers[-1]["digest"])
+    with tempfile.TemporaryFile() as tar, tempfile.TemporaryFile() as seed_file:
+        base_diff_ids = docker_image_layer(stage, repo, BASE, base_config, base_layers, tar)
+        stage("SEED")
+        tar.seek(0)
+        require(not os.environ.get("GZIP"))
+        require(command(["gzip", "--rsyncable", "-n", "-1", "-c"], metadata["seed_size"],
+                        source=tar, destination=seed_file) == metadata["seed_size"], "SIZE_MISMATCH")
+        seed_file.seek(0)
+        seed = seed_file.read(metadata["seed_size"])
+        require(len(seed) == metadata["seed_size"] and hash_bytes(seed) == metadata["seed_digest"],
+                "DIGEST_MISMATCH")
+
     parents = {}
     for diff_id, descriptor in zip(base_diff_ids[:-1], base_layers[:-1]):
         parents.setdefault(diff_id, set()).add((descriptor["digest"], descriptor["size"]))
@@ -549,24 +571,7 @@ def run(stage, args, config_path):
         add_payload(payloads, layer, data)
     require(set(parts) == REQUIRED | used)
 
-    with tempfile.TemporaryFile() as seed_file, tempfile.TemporaryFile() as target:
-        with tempfile.TemporaryFile() as old_layer, tempfile.TemporaryFile() as tar:
-            stage("BASE_LAYER_GET")
-            require(registry.get_blob(base_last["digest"], base_last["size"],
-                                      destination=old_layer) == base_last["size"], "SIZE_MISMATCH")
-            stage("SEED")
-            old_layer.seek(0)
-            require(identity(old_layer, base_last["size"]) == (base_last["digest"], base_last["size"]))
-            old_layer.seek(0)
-            layer_diff_id(old_layer, base_diff_ids[-1], tar)
-            tar.seek(0)
-            require(not os.environ.get("GZIP"))
-            require(command(["gzip", "--rsyncable", "-n", "-1", "-c"], metadata["seed_size"],
-                            source=tar, destination=seed_file) == metadata["seed_size"])
-        seed_file.seek(0)
-        seed = seed_file.read(metadata["seed_size"])
-        require(len(seed) == metadata["seed_size"] and hash_bytes(seed) == metadata["seed_digest"])
-
+    with tempfile.TemporaryFile() as target:
         stage("RESTORE")
         target_last = layers[-1]
         restore(seed, parts["patch.zst"], target, target_last)
