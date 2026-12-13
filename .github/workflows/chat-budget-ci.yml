@@ -15,8 +15,8 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: 6079027d96a3818fc13afa20fb3cabe2013def2a
-  TEST_CHATBOT_TREE: 1ca3b36e4d04a89665fd3f9df60e79208ebe6ec2
+  TEST_CHATBOT_SHA: ff3f64ccecf915eba24130ede610be0ef237063b
+  TEST_CHATBOT_TREE: 0702763b5020d73516fef45e696cf1ae6d4a7e69
 
 jobs:
   verify:
@@ -46,7 +46,8 @@ jobs:
             exit 1
           fi
           if [[ "$PUBLISH_TEST_IMAGE" == true &&
-                ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
+                ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" ||
+                  ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
             echo 'FAIL: TEST publication requires the pinned commit and a new run' >&2
             exit 1
           fi
@@ -113,6 +114,54 @@ jobs:
           </settings>
           XML
 
+          report_focused_failure_lines() {
+            python3 - "$work/maven.log" "$work/chatbot/tryfun-chatbot-server/target/surefire-reports" 2>/dev/null <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          test_classes = {
+              "ChatContextAssemblerTest": 1,
+              "ChatContextBudgetAblationTest": 2,
+              "ChatContextAssemblerQuarantineTest": 3,
+              "MemoryEvidenceRankerTest": 4,
+          }
+          classes = {
+              **test_classes,
+              "ChatContextAssembler": 5,
+              "MemoryEvidenceRanker": 6,
+              "ChatbotConfig": 7,
+          }
+          names = "|".join(re.escape(name) for name in classes)
+          compiler = re.compile(
+              rf"^\[ERROR\] [^\r\n]*/({names})\.java:\[([1-9][0-9]{{0,5}}),[0-9]+\]"
+          )
+          frame = re.compile(
+              rf"(?m)^\s*at com\.tryfun\.chatbot\.(?:manager|sdk\.config)\."
+              rf"({names})(?:\$[\w$]+)?\.[\w$<>]+\(\1\.java:([1-9][0-9]{{0,5}})\)$"
+          )
+          locations = set()
+          with Path(sys.argv[1]).open(encoding="utf-8", errors="replace") as log:
+              for line in log:
+                  match = compiler.match(line)
+                  if match:
+                      locations.add((classes[match[1]], int(match[2])))
+          reports = Path(sys.argv[2])
+          for name in test_classes:
+              for report in reports.glob(f"TEST-*.{name}.xml"):
+                  try:
+                      suite = ET.parse(report).getroot()
+                  except ET.ParseError:
+                      continue
+                  for issue in (*suite.findall("./testcase/failure"), *suite.findall("./testcase/error")):
+                      for match in frame.finditer(issue.text or ""):
+                          locations.add((classes[match[1]], int(match[2])))
+          for code, line_number in sorted(locations)[:20]:
+              print(f"FOCUSED_FAILURE_LINE {code} {line_number}")
+          PY
+          }
+
           run_maven() {
             local stage="$1" directory="$2"
             shift 2
@@ -122,6 +171,9 @@ jobs:
                 mvn -B -ntp -s "$work/settings.xml" "-Dmaven.repo.local=$work/m2" \
                 -Dmaven.wagon.http.retryHandler.count=3 "$@"
             ) >"$work/maven.log" 2>&1; then
+              if [[ "$stage" == focused-tests ]]; then
+                report_focused_failure_lines || true
+              fi
               echo "FAIL: $stage" >&2
               exit 1
             fi
@@ -166,6 +218,11 @@ jobs:
             ChatContextBudgetAblationTest
             ChatContextAssemblerQuarantineTest
           )
+          if [[ "$PUBLISH_TEST_IMAGE" == true ]] ||
+             [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
+                       -name MemoryEvidenceRankerTest.java -print -quit)" ]]; then
+            tests+=(MemoryEvidenceRankerTest)
+          fi
           test_selector=$(IFS=,; echo "${tests[*]}")
           run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
             "${shared_versions[@]}" -Dmaven.test.skip=false -DskipTests=false \
