@@ -837,20 +837,76 @@ jobs:
               --digest "$capsule_digest" <handoff.zip)
             [[ "$pushed_digest" == "$capsule_digest" ]]
 
+            stage=CAPSULE_READBACK
+            # Inspect only the pinned client's first error line, before any response body.
+            http_error='^(failed to get blob[^[:cntrl:]]*: )?request failed: [^[]*\[http ([1-5][0-9]{2})\]:'
+            for attempt in 1 2 3; do
+              if timeout --kill-after=5s 30s regctl blob get "$repository" "$capsule_digest" \
+                   --format raw-body >relay-readback.zip 2>relay-readback.err; then
+                break
+              else
+                readback_rc=$?
+              fi
+              readback_error=''
+              IFS= read -r readback_error <relay-readback.err || true
+              readback_reason=OTHER
+              if [[ "$readback_rc" == 124 || "$readback_rc" == 137 ]]; then
+                readback_reason=TIMEOUT
+              elif [[ "${readback_error,,}" =~ $http_error ]]; then
+                case "${BASH_REMATCH[2]}" in
+                  401|403) readback_reason=AUTH ;;
+                  404) readback_reason=NOT_FOUND ;;
+                  429) readback_reason=HTTP_429 ;;
+                  5[0-9][0-9]) readback_reason=HTTP_5XX ;;
+                esac
+                case "$readback_reason" in
+                  NOT_FOUND|HTTP_429|HTTP_5XX)
+                    if (( attempt < 3 )); then
+                      sleep "$attempt"
+                      continue
+                    fi
+                    ;;
+                esac
+              else
+                case "${readback_error,,}" in
+                  *timeout*|*'deadline exceeded'*|*'timed out'*) readback_reason=TIMEOUT ;;
+                  *unauthorized*|*forbidden*|*authentication*|*'access denied'*|*credential*)
+                    readback_reason=AUTH ;;
+                esac
+              fi
+              printf 'FAIL: RELAY_CAPSULE_READBACK_%s\n' "$readback_reason" >&3
+              exit 1
+            done
+            stage=CAPSULE_READBACK_INTEGRITY
+            [[ "$(stat -c '%s' -- relay-readback.zip)" == "$capsule_bytes" ]]
+            printf '%s  relay-readback.zip\n' "${capsule_digest#sha256:}" | sha256sum --check --status
+            cmp -s -- handoff.zip relay-readback.zip
+
             stage=CAPSULE_VERIFY
             if ! timeout --kill-after=5s 10m python3 receive-transfer.py --verify-only "$repository" \
                   "$GITHUB_RUN_ID" "$TEST_CHATBOT_SHA" "$capsule_digest" "$target_digest" \
                   >relay-verify.out; then
               printf '%s\n' 'FAIL: RELAY_CAPSULE_VERIFY' >&3
-              if IFS= read -r verify_failure <relay-verify.out; then
-                case "$verify_failure" in
-                'TRANSFER_FAILED stage=ARGUMENTS'|'TRANSFER_FAILED stage=CONTEXT'|\
-                'TRANSFER_FAILED stage=REGISTRY_PREFLIGHT'|\
-                'TRANSFER_FAILED stage=CAPSULE'|'TRANSFER_FAILED stage=BASELINE'|\
-                'TRANSFER_FAILED stage=PARENTS'|'TRANSFER_FAILED stage=SEED'|\
-                'TRANSFER_FAILED stage=RESTORE')
-                  printf '%s\n' "$verify_failure" >&3
-                  ;;
+              failure_pattern='^TRANSFER_FAILED stage=([A-Z_]{1,48})( (code|reason)=([A-Z0-9_]{1,32}))?$'
+              if IFS= read -r verify_failure <relay-verify.out &&
+                 [[ "$verify_failure" =~ $failure_pattern ]]; then
+                verify_stage="${BASH_REMATCH[1]}"
+                verify_reason="${BASH_REMATCH[4]}"
+                case "$verify_stage" in
+                  ARGUMENTS|CONTEXT|CAPSULE_GET|CAPSULE_DIGEST|CAPSULE_ZIP|CAPSULE_METADATA|\
+                  CAPSULE_PATCH_DIGEST|CAPSULE_MANIFEST|CAPSULE_CONFIG|BASE_MANIFEST_GET|BASE_MANIFEST|\
+                  BASE_CONFIG_GET|BASE_CONFIG|PARENTS|BASE_LAYER_GET|SEED|RESTORE|TAG_HEAD|TARGET_LAYER_HEAD|\
+                  REGISTRY_PREFLIGHT|CAPSULE|BASELINE)
+                    case "$verify_reason" in
+                      '') printf 'TRANSFER_FAILED stage=%s\n' "$verify_stage" >&3 ;;
+                      AUTH|AUTH_401|AUTH_403|HTTP_1XX|HTTP_2XX|HTTP_3XX|HTTP_4XX|HTTP_404|HTTP_429|HTTP_5XX|\
+                      TIMEOUT|STDERR_LIMIT|SIZE_LIMIT|INVALID|DIGEST_MISMATCH|DIGEST_FORMAT|SIZE_MISMATCH|\
+                      TLS|NETWORK|CLIENT_FORMAT|CLIENT_ERROR|EMPTY_BODY|TAG_CONFLICT|ZIP_INVALID|\
+                      INVALID_FORMAT|IO|INTERRUPTED|INTERNAL|NOT_FOUND|OTHER|INTEGRITY)
+                        printf 'TRANSFER_FAILED stage=%s reason=%s\n' "$verify_stage" "$verify_reason" >&3 ;;
+                      *) printf 'TRANSFER_FAILED stage=%s reason=OTHER\n' "$verify_stage" >&3 ;;
+                    esac
+                    ;;
                 esac
               fi
               exit 1
