@@ -166,7 +166,7 @@ def unpack(raw):
 
 
 def command(argv, limit, source=None, destination=None, missing_prefix=None, env=None,
-            timeout=300):
+            timeout=300, transport_retry=False):
     """Keep subprocess output bounded and private, including error output."""
     output = io.BytesIO() if destination is None else destination
     errors = bytearray()
@@ -203,9 +203,9 @@ def command(argv, limit, source=None, destination=None, missing_prefix=None, env
     if status != 0:
         if missing_prefix is not None and received == 0 and not_found(errors, missing_prefix):
             return None
-        raise Rejected(client_error(errors))
+        raise Rejected(transport_pull_error(errors) if transport_retry else client_error(errors))
     if errors:
-        raise Rejected(client_error(errors))
+        raise Rejected("CLIENT_ERROR" if transport_retry else client_error(errors))
     return output.getvalue() if destination is None else received
 
 
@@ -299,6 +299,23 @@ def client_error(stderr):
     if b"template:" in line:
         return "CLIENT_FORMAT"
     return "CLIENT_ERROR"
+
+
+def transport_pull_error(stderr):
+    # Every nonempty line must be recognized as transient to allow a retry.
+    reason = "CLIENT_ERROR"
+    for line in bytes(stderr).splitlines():
+        if not line.strip():
+            continue
+        if any(marker in line.lower() for marker in (
+                b"filesystem layer verification failed", b"failed to verify digest",
+                b"failed size validation", b"unexpected commit digest")):
+            return "DIGEST_MISMATCH"
+        code = client_error(line)
+        if code not in {"TIMEOUT", "NETWORK"}:
+            return code
+        reason = code
+    return reason
 
 
 def not_found(stderr, prefix):
@@ -406,11 +423,28 @@ def save_layer_diff_id(stream, descriptor, expected, limit, output):
     require(size > 0 and digest == expected, "DIGEST_MISMATCH")
 
 
-def docker_image_layer(stage, repo, digest, config, layers, output, transport=False):
+def docker_image_layer(stage, repo, digest, config, layers, output, transport=False,
+                       verify_only=False):
     label = "TRANSPORT" if transport else "BASE"
     ref = repo + "@" + digest
     stage(label + "_PULL")
-    command(["docker", "pull", "--quiet", "--platform", "linux/amd64", ref], 16384)
+    pull = ["docker", "pull", "--quiet", "--platform", "linux/amd64", ref]
+    if transport and verify_only:
+        deadline = time.monotonic() + 300
+        try:
+            command(pull, 16384, transport_retry=True)
+        except Rejected as error:
+            if error.code not in {"TIMEOUT", "NETWORK"}:
+                raise
+            if deadline - time.monotonic() <= 2:
+                raise
+            time.sleep(2)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            command(pull, 16384, timeout=remaining, transport_retry=True)
+    else:
+        command(pull, 16384)
     stage(label + "_IMAGE_ID")
     image_id = command(["docker", "image", "inspect", "--format", "{{.Id}}", ref], 4096).strip()
     require(re.fullmatch(DIGEST.encode("ascii"), image_id), "DIGEST_FORMAT")
@@ -450,13 +484,14 @@ def docker_image_layer(stage, repo, digest, config, layers, output, transport=Fa
     return diff_ids
 
 
-def transport_capsule(stage, registry, transport_digest, capsule_digest):
+def transport_capsule(stage, registry, transport_digest, capsule_digest, verify_only=False):
     stage("TRANSPORT_MANIFEST_GET")
     raw = registry.get_manifest(transport_digest, TRANSPORT_DOC_LIMIT)
     stage("TRANSPORT_MANIFEST")
     config, layers = read_manifest(raw, transport_digest, transport=True)
     output = io.BytesIO()
-    docker_image_layer(stage, registry.repo, transport_digest, config, layers, output, transport=True)
+    docker_image_layer(stage, registry.repo, transport_digest, config, layers, output,
+                       transport=True, verify_only=verify_only)
     raw_tar = output.getvalue()
 
     stage("TRANSPORT_TAR")
@@ -506,7 +541,8 @@ def run(stage, args, config_path):
     execution_context(mode, run_id)
     registry = Registry(repo, config_path)
 
-    capsule = transport_capsule(stage, registry, transport_digest, capsule_digest)
+    capsule = transport_capsule(stage, registry, transport_digest, capsule_digest,
+                                verify_only=mode == "--verify-only")
     stage("CAPSULE_ZIP")
     parts = unpack(capsule)
     stage("CAPSULE_METADATA")
