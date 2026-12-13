@@ -26,7 +26,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.fork == false
     runs-on: ${{ inputs.publish_test_image && 'ubuntu-22.04' || 'ubuntu-24.04' }}
-    timeout-minutes: 50
+    timeout-minutes: ${{ inputs.publish_test_image && 345 || 50 }}
     defaults:
       run:
         shell: bash
@@ -419,8 +419,8 @@ jobs:
           import tty
           diagnostics = os.fdopen(3, "w", buffering=1)
 
-          hard_limit = 18 * 60
-          stall_limit = 5 * 60
+          hard_limit = 315 * 60
+          stall_limit = 30 * 60
           units = {b"B": 1, b"kB": 10**3, b"KB": 10**3, b"MB": 10**6,
                    b"GB": 10**9, b"TB": 10**12}
           csi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -460,15 +460,20 @@ jobs:
                           stage = "LAYERS"
                       else:
                           stage = "PREPARE"
+                      # Only a layer with observed bytes and no completion can stall.
+                      stalled = bool(uploaded.keys() - done) and now - last_progress >= stall_limit
                       if now >= next_report:
                           print(f"TCR_PUSH_{stage} seconds={int(now-started)} "
                                 f"layers={len(seen)} complete={len(done)} "
                                 f"cli_bytes={sum(uploaded.values())} "
                                 f"idle_seconds={int(now-last_progress)} "
-                                f"stalled={int(now-last_progress >= stall_limit)}", file=diagnostics)
+                                f"stalled={int(stalled)}", file=diagnostics)
                           next_report = now + 30
                       if now - started >= hard_limit:
                           print(f"FAIL: TCR_PUSH_{stage}_TIMEOUT", file=diagnostics)
+                          return 1
+                      if stalled:
+                          print("FAIL: TCR_PUSH_LAYERS_STALLED", file=diagnostics)
                           return 1
                       if not select.select([master], [], [], min(1, hard_limit - (now-started)))[0]:
                           continue
