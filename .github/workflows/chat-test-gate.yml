@@ -112,8 +112,8 @@ jobs:
           case "$PHASE" in
             auth) chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3 ;;
             smoke-first|smoke-rest|full|recover)
-              chatbot_sha=97a3e1b980b3846a7fd2e0d5fa4e0ea9a38ef8f0
-              chatbot_tree=7d318d3f28c09e852913305636f9d411cc74df3a
+              chatbot_sha=da4955052877f33c4aead9f4ae9a38eaf8a01b84
+              chatbot_tree=cd3ec6a5f4c3b92a9d444ee16f66c074768048d6
               ;;
             reprobe) chatbot_sha="$REPROBE_CHATBOT_SHA" ;;
           esac
