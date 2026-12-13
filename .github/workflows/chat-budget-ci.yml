@@ -15,8 +15,8 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: bc78d0d6d52af447801b917ccf36d696e386efa4
-  TEST_CHATBOT_TREE: f1ae6b9fde9f8fbc17b20eb5c0df81bdfed7f450
+  TEST_CHATBOT_SHA: ea959f68ec6a242e2fbf51e53670e836dbebd678
+  TEST_CHATBOT_TREE: a4999beeb33c553af4ba7e305879769d92b43913
 
 jobs:
   verify:
@@ -280,35 +280,7 @@ jobs:
             echo 'PASS: package verification'
           fi
 
-      - name: Download and verify pinned regctl
-        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tool_dir="$RUNNER_TEMP/chat-budget/regctl-tool"
-          if ! mkdir -- "$tool_dir" 2>/dev/null; then
-            echo 'FAIL: REGCTL_SETUP' >&2
-            exit 1
-          fi
-          if ! curl --disable -fsSL --proto '=https' --proto-redir '=https' \
-               --connect-timeout 15 --max-time 90 \
-               'https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64' \
-               -o "$tool_dir/regctl" >/dev/null 2>&1; then
-            echo 'FAIL: REGCTL_DOWNLOAD' >&2
-            exit 1
-          fi
-          if ! (
-            cd "$tool_dir" &&
-            printf '%s  regctl\n' '5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4' |
-              sha256sum --check --status &&
-              chmod 0500 regctl
-          ) >/dev/null 2>&1; then
-            echo 'FAIL: REGCTL_INTEGRITY' >&2
-            exit 1
-          fi
-          echo 'PASS: REGCTL_INTEGRITY'
-
-      - name: Publish and verify the run-specific TEST image in chunks
+      - name: Pull the private Java 8 base and build the TEST image
         if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         env:
           REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
@@ -319,17 +291,81 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          if ! cd "$RUNNER_TEMP/chat-budget" 2>/dev/null; then
-            echo 'FAIL: TCR_PUBLISH_SETUP' >&2
-            exit 1
-          fi
+          cd "$RUNNER_TEMP/chat-budget"
           component='[a-z0-9]+([._-][a-z0-9]+)*'
           repository="^ccr\.ccs\.tencentyun\.com/$component/$component"
           if [[ "$REGISTRY_HOST" != ccr.ccs.tencentyun.com ||
                 ! "$IMAGE_REPOSITORY" =~ ${repository}$ ||
                 ! "$BASE_IMAGE" =~ ${repository}:j8$ ||
-                "$IMAGE_REPOSITORY" == "${BASE_IMAGE%:j8}" ||
-                ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || "$GITHUB_RUN_ATTEMPT" != 1 ||
+                "$IMAGE_REPOSITORY" == "${BASE_IMAGE%:j8}" ]]; then
+            echo 'FAIL: registry configuration' >&2
+            exit 1
+          fi
+          printf '%s\n' "$REGISTRY_HOST" >registry-host
+          printf '%s\n' "$IMAGE_REPOSITORY" >image-repository
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$PWD/docker-auth.XXXXXX")
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          if ! (
+            [[ -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]] &&
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              docker login "$REGISTRY_HOST" --username "$REGISTRY_USER" --password-stdin &&
+            unset REGISTRY_TOKEN &&
+            docker pull --platform linux/amd64 "$BASE_IMAGE"
+          ) >base-pull.log 2>&1; then
+            echo 'FAIL: private base image pull' >&2
+            exit 1
+          fi
+          base_digest=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' base-pull.log)
+          if [[ ! "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'FAIL: base image digest' >&2
+            exit 1
+          fi
+          printf '%s\n' "$base_digest" >base-digest
+          echo 'PASS: private base image pull'
+
+          # BuildKit can resolve the pinned manifest remotely. Keep the authenticated
+          # Docker config available to Buildx, outside the build context.
+          unset REGISTRY_TOKEN
+          image="$IMAGE_REPOSITORY:test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+          if ! (
+            shopt -s nullglob
+            jars=(image-context/tryfun-chatbot-server-*.jar)
+            IFS= read -r from <image-context/Dockerfile &&
+            [[ "$from" == "FROM $BASE_IMAGE" ]] &&
+            {
+              printf 'FROM %s@%s\n' "${BASE_IMAGE%:j8}" "$base_digest" &&
+              tail -n +2 image-context/Dockerfile
+            } >Dockerfile.pinned &&
+            [[ "${#jars[@]}" == 1 ]] &&
+            version="${jars[0]##*/tryfun-chatbot-server-}" &&
+            docker buildx build --load --platform linux/amd64 --network=none \
+              --provenance=false --sbom=false --tag "$image" \
+              --file Dockerfile.pinned \
+              --build-arg SERVICE_CODE=tryfun-chatbot-server \
+              --build-arg "VERSION=${version%.jar}" image-context
+          ) >image-build.log 2>&1; then
+            echo 'FAIL: TEST image build' >&2
+            exit 1
+          fi
+          echo 'PASS: TEST image build'
+
+      - name: Push the run-specific TEST image
+        if: ${{ inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        env:
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$PWD/docker-auth.XXXXXX")
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          tag="test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+          registry_host=$(<registry-host)
+          image="$(<image-repository):$tag"
+          if [[ ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || "$GITHUB_RUN_ATTEMPT" != 1 ||
                 -z "$REGISTRY_USER" || -z "$REGISTRY_TOKEN" ]]; then
             echo 'FAIL: TCR_PUBLISH_CONFIGURATION' >&2
             exit 1
@@ -339,7 +375,7 @@ jobs:
             local rc="$1" log="$2"
             if grep -Eiq \
                  -e 'unauthorized|authentication required|authorization failed|access denied|(^|[[:space:]])denied:' \
-                 -e 'insufficient.scope|incorrect username or password|no basic auth credentials|401[[:space:]]+unauthorized|403[[:space:]]+forbidden|http status( code)?[^[:digit:]]*(401|403)([^[:digit:]]|$)' \
+                 -e 'insufficient.scope|incorrect username or password|no basic auth credentials|403[[:space:]]+forbidden' \
                  "$log"; then
               echo AUTH
             elif [[ "$rc" == 124 ]] ||
@@ -358,139 +394,46 @@ jobs:
             fi
           }
 
-          fail_transport() {
-            local stage="$1" rc="$2" log="$3"
-            printf 'FAIL: TCR_%s_%s\n' "$stage" "$(transport_status "$rc" "$log")" >&2
-            exit 1
-          }
-
-          if ! publish_dir=$(mktemp -d "$PWD/chunk-publish.XXXXXX" 2>/dev/null); then
-            echo 'FAIL: TCR_PUBLISH_SETUP' >&2
-            exit 1
-          fi
-          unset DOCKER_AUTH_CONFIG
-          export DOCKER_CONFIG="$publish_dir/docker"
-          export REGCTL_CONFIG="$publish_dir/regctl.json"
-          layout="$publish_dir/layout"
-          regctl="$PWD/regctl-tool/regctl"
-          builder="chat-test-${GITHUB_RUN_ID}"
-          cleanup_registry() {
-            timeout --kill-after=2s 5s docker buildx rm "$builder" >/dev/null 2>&1 || true
-            timeout --kill-after=2s 5s env -u REGISTRY_TOKEN \
-              docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
-            rm -rf -- "$publish_dir" >/dev/null 2>&1
-          }
-          trap cleanup_registry EXIT
-          if ! mkdir -- "$DOCKER_CONFIG" 2>/dev/null; then
-            echo 'FAIL: TCR_PUBLISH_SETUP' >&2
-            exit 1
-          fi
-          if printf '%s\n' "$REGISTRY_TOKEN" |
-               timeout --verbose --kill-after=5s 60s env -u REGISTRY_TOKEN \
-                 docker login "$REGISTRY_HOST" --username "$REGISTRY_USER" --password-stdin >registry-login.log 2>&1; then
-            unset REGISTRY_TOKEN
-          else
-            fail_transport LOGIN "$?" registry-login.log
-          fi
-
-          if timeout --verbose --kill-after=5s 3m \
-               docker pull --platform linux/amd64 "$BASE_IMAGE" >base-pull.log 2>&1; then
-            echo 'PASS: TCR_BASE_PULL'
-          else
-            fail_transport BASE_PULL "$?" base-pull.log
-          fi
-          base_digest=$(sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p' base-pull.log)
-          if [[ ! "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo 'FAIL: TCR_BASE_DIGEST' >&2
+          authenticated=false
+          for attempt in 1 2; do
+            stage=LOGIN
+            rc=0
+            log="image-login-${attempt}.log"
+            if [[ "$authenticated" == false ]]; then
+              if printf '%s\n' "$REGISTRY_TOKEN" |
+                   timeout --verbose --kill-after=5s 60s env -u REGISTRY_TOKEN \
+                     docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin >"$log" 2>&1; then
+                unset REGISTRY_TOKEN
+                authenticated=true
+              else
+                rc=$?
+              fi
+            fi
+            if [[ "$authenticated" == true ]]; then
+              stage=PUSH
+              log="image-push-${attempt}.log"
+              if timeout --verbose --kill-after=5s 12m docker push "$image" >"$log" 2>&1; then
+                break
+              else
+                rc=$?
+              fi
+            fi
+            status=$(transport_status "$rc" "$log")
+            if [[ "$attempt" == 1 && ( "$status" == TRANSIENT || "$status" == TIMEOUT ) ]]; then
+              printf 'RETRY: TCR_%s_%s\n' "$stage" "$status" >&2
+              sleep 5
+            else
+              printf 'FAIL: TCR_%s_%s\n' "$stage" "$status" >&2
+              exit 1
+            fi
+          done
+          digest=$(sed -nE "s/^$tag: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p" "$log")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'FAIL: TCR_PUSH_DIGEST' >&2
             exit 1
           fi
-
-          shopt -s nullglob
-          jars=(image-context/tryfun-chatbot-server-*.jar)
-          if ! {
-            IFS= read -r from <image-context/Dockerfile &&
-            [[ "$from" == "FROM $BASE_IMAGE" && "${#jars[@]}" == 1 ]] &&
-            {
-              printf 'FROM %s@%s\n' "${BASE_IMAGE%:j8}" "$base_digest" &&
-              tail -n +2 image-context/Dockerfile
-            } >Dockerfile.pinned
-          } >image-context.log 2>&1; then
-            echo 'FAIL: TCR_BUILD_CONTEXT' >&2
-            exit 1
-          fi
-          version="${jars[0]##*/tryfun-chatbot-server-}"
-          image="$IMAGE_REPOSITORY:test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
-          if timeout --verbose --kill-after=5s 30s docker buildx create \
-               --name "$builder" --driver docker-container >buildx-setup.log 2>&1; then
-            :
-          else
-            fail_transport BUILDX_SETUP "$?" buildx-setup.log
-          fi
-          if timeout --verbose --kill-after=5s 10m docker buildx build --builder "$builder" \
-               --platform linux/amd64 --network=none --progress=plain --no-cache \
-               --provenance=false --sbom=false --tag "$image" \
-               --file Dockerfile.pinned \
-               --build-arg SERVICE_CODE=tryfun-chatbot-server \
-               --build-arg "VERSION=${version%.jar}" \
-               --output "type=oci,tar=false,dest=$layout,oci-mediatypes=false" \
-               image-context >buildx-export.log 2>&1; then
-            echo 'PASS: TCR_BUILDX_EXPORT'
-          else
-            fail_transport BUILDX_EXPORT "$?" buildx-export.log
-          fi
-
-          if ! digest=$(python3 - "$layout" 2>/dev/null <<'PYTHON'
-          import hashlib
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          layout = Path(sys.argv[1])
-          descriptor, = json.loads((layout / "index.json").read_bytes())["manifests"]
-          digest = descriptor["digest"]
-          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-              raise ValueError("invalid digest")
-          if descriptor["mediaType"] not in {
-              "application/vnd.docker.distribution.manifest.v2+json",
-              "application/vnd.oci.image.manifest.v1+json",
-          }:
-              raise ValueError("expected a single image manifest")
-          hex_digest = digest.removeprefix("sha256:")
-          manifest = (layout / "blobs" / "sha256" / hex_digest).read_bytes()
-          if len(manifest) != descriptor["size"] or hashlib.sha256(manifest).hexdigest() != hex_digest:
-              raise ValueError("manifest integrity check failed")
-          print(digest)
-          PYTHON
-          ); then
-            echo 'FAIL: TCR_OCI_DIGEST' >&2
-            exit 1
-          fi
-
-          if ! timeout --kill-after=5s 30s "$regctl" registry set "$REGISTRY_HOST" \
-               --blob-chunk 4194304 --blob-max 4194304 >regctl-config.log 2>&1; then
-            echo 'FAIL: TCR_REGCTL_CONFIGURATION' >&2
-            exit 1
-          fi
-          if timeout --verbose --kill-after=5s 15m "$regctl" image copy \
-               "ocidir://$layout@$digest" "$image" >regctl-copy.log 2>&1; then
-            echo 'PASS: TCR_CHUNK_PUSH'
-          else
-            fail_transport CHUNK_PUSH "$?" regctl-copy.log
-          fi
-          if registry_digest=$(timeout --verbose --kill-after=5s 60s \
-               "$regctl" image digest "$image" 2>registry-manifest.log); then
-            :
-          else
-            fail_transport TAG_LOOKUP "$?" registry-manifest.log
-          fi
-          if [[ "$registry_digest" != "$digest" ]]; then
-            echo 'FAIL: TCR_TAG_DIGEST_MISMATCH' >&2
-            exit 1
-          fi
-          echo 'PASS: TCR_TAG_DIGEST'
           printf 'IMAGE_DIGEST=%s\nBASE_IMAGE_DIGEST=%s\nZIP_SHA256=%s\n' \
-            "$digest" "$base_digest" "$(<zip-sha256)"
+            "$digest" "$(<base-digest)" "$(<zip-sha256)"
 
       - name: Clean ephemeral workspace
         if: always()
