@@ -111,8 +111,10 @@ jobs:
           umask 077
           case "$PHASE" in
             auth) chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3 ;;
-            smoke-first|smoke-rest) chatbot_sha=9816764ee5ec0398545fb863e6828a97cd9a4570 ;;
-            full|recover) chatbot_sha=a0f7354a351a5d7bcd24f1e66a251b3ec2d4cf19 ;;
+            smoke-first|smoke-rest|full|recover)
+              chatbot_sha=b5f0e6f260a8548f92d6e5e48d8120f854fa188f
+              chatbot_tree=355167e8045b0d3bb1e6893da5983ce033491267
+              ;;
             reprobe) chatbot_sha="$REPROBE_CHATBOT_SHA" ;;
           esac
           parent_sha=e2b0a9e21c5e5645dd912fe44cdedb7ab4642dbb
@@ -142,6 +144,13 @@ jobs:
 
           fetch_commit tryfun-chatbot "$chatbot_sha" chatbot.git >/dev/null 2>&1 ||
             fail CHATBOT_FETCH_FAILED
+          case "$PHASE" in
+            smoke-first|smoke-rest|full|recover)
+              actual_tree=$(git --git-dir=chatbot.git rev-parse --verify 'FETCH_HEAD^{tree}' 2>/dev/null) ||
+                fail CHATBOT_TREE_MISMATCH
+              [[ "$actual_tree" == "$chatbot_tree" ]] || fail CHATBOT_TREE_MISMATCH
+              ;;
+          esac
           if [[ "$PHASE" == reprobe ]] &&
              [[ "$(git --git-dir=chatbot.git rev-parse 'FETCH_HEAD^{tree}' 2>/dev/null)" != "$REPROBE_CHATBOT_TREE" ]]; then
             fail REPROBE_TREE_MISMATCH
