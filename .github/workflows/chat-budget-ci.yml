@@ -813,6 +813,10 @@ jobs:
             baseline_id=$(docker image inspect --format '{{.Id}}' "$baseline")
             candidate_id=$(docker image inspect --format '{{.Id}}' "$candidate")
             [[ "$baseline_id" =~ ^sha256:[0-9a-f]{64}$ && "$candidate_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+            stage=BASE_CONFIG_INTEGRITY
+            baseline_config=$(python3 -c 'import json; print(json.load(open("base-manifest.json"))["config"]["digest"])')
+            [[ "$baseline_id" == "$baseline_config" ]]
+            stage=IMAGE_SAVE
             timeout --kill-after=5s 5m docker image save --output baseline-image.tar "$baseline_id"
             timeout --kill-after=5s 5m docker image save --output candidate-image.tar "$candidate_id"
 
@@ -944,6 +948,8 @@ jobs:
                   ARGUMENTS|CONTEXT|CAPSULE_GET|CAPSULE_DIGEST|CAPSULE_ZIP|CAPSULE_METADATA|\
                   CAPSULE_PATCH_DIGEST|CAPSULE_MANIFEST|CAPSULE_CONFIG|BASE_MANIFEST_GET|BASE_MANIFEST|\
                   BASE_CONFIG_GET|BASE_CONFIG|PARENTS|BASE_LAYER_GET|SEED|RESTORE|TAG_HEAD|TARGET_LAYER_HEAD|\
+                  BASE_PULL|BASE_IMAGE_ID|BASE_SAVE|BASE_ARCHIVE|BASE_LAYER|\
+                  TRANSPORT_PULL|TRANSPORT_IMAGE_ID|TRANSPORT_SAVE|TRANSPORT_ARCHIVE|\
                   REGISTRY_PREFLIGHT|CAPSULE|BASELINE|TRANSPORT_MANIFEST_GET|TRANSPORT_MANIFEST|\
                   TRANSPORT_CONFIG_GET|TRANSPORT_CONFIG|TRANSPORT_LAYER_GET|TRANSPORT_LAYER|\
                   TRANSPORT_TAR|TRANSPORT_CAPSULE|TRANSPORT_ZIP|TRANSPORT_DIGEST|TRANSPORT_COPY|TRANSPORT_LAYOUT)
@@ -951,7 +957,7 @@ jobs:
                       '') printf 'TRANSFER_FAILED stage=%s\n' "$verify_stage" >&3 ;;
                       AUTH|AUTH_401|AUTH_403|HTTP_1XX|HTTP_2XX|HTTP_3XX|HTTP_4XX|HTTP_404|HTTP_429|HTTP_5XX|\
                       TIMEOUT|STDERR_LIMIT|SIZE_LIMIT|INVALID|DIGEST_MISMATCH|DIGEST_FORMAT|SIZE_MISMATCH|\
-                      TLS|NETWORK|CLIENT_FORMAT|CLIENT_ERROR|EMPTY_BODY|TAG_CONFLICT|ZIP_INVALID|\
+                      TLS|NETWORK|CLIENT_FORMAT|CLIENT_ERROR|EMPTY_BODY|TAG_CONFLICT|ZIP_INVALID|TAR_INVALID|\
                       INVALID_FORMAT|IO|INTERRUPTED|INTERNAL|NOT_FOUND|OTHER|INTEGRITY)
                         printf 'TRANSFER_FAILED stage=%s reason=%s\n' "$verify_stage" "$verify_reason" >&3 ;;
                       *) printf 'TRANSFER_FAILED stage=%s reason=OTHER\n' "$verify_stage" >&3 ;;
@@ -961,6 +967,11 @@ jobs:
               fi
               exit 1
             fi
+            stage=CAPSULE_VERIFY_RECEIPT
+            mapfile -t verify_receipt <relay-verify.out
+            [[ "${#verify_receipt[@]}" == 1 ]]
+            expected_verify="TRANSFER_OK mode=verify-only run_id=$GITHUB_RUN_ID source_sha=$TEST_CHATBOT_SHA target_digest=$target_digest"
+            [[ "${verify_receipt[0]}" == "$expected_verify" ]]
             printf '%s\n' "${receipt[@]}" "CAPSULE_DIGEST=$capsule_digest" \
               "TRANSPORT_DIGEST=$transport_digest" >&3
           ) 3>&1 >relay-private.log 2>&1
