@@ -15,8 +15,8 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: 31bbf9b1a6a104dbb7b2821343ec667b5eb3e86e
-  TEST_CHATBOT_TREE: 18bc7b157ae1496e91408450499e18482b98e406
+  TEST_CHATBOT_SHA: bc78d0d6d52af447801b917ccf36d696e386efa4
+  TEST_CHATBOT_TREE: f1ae6b9fde9f8fbc17b20eb5c0df81bdfed7f450
 
 jobs:
   verify:
@@ -365,19 +365,71 @@ jobs:
           tag="test-${TEST_CHATBOT_SHA}-${GITHUB_RUN_ID}"
           registry_host=$(<registry-host)
           image="$(<image-repository):$tag"
-          if ! {
-            [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" == 1 ]] &&
-            [[ -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]] &&
-            printf '%s\n' "$REGISTRY_TOKEN" |
-              docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin &&
-            unset REGISTRY_TOKEN
-          } >image-login.log 2>&1 || ! docker push "$image" >image-push.log 2>&1; then
-            echo 'FAIL: TEST image push' >&2
+          if [[ ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || "$GITHUB_RUN_ATTEMPT" != 1 ||
+                -z "$REGISTRY_USER" || -z "$REGISTRY_TOKEN" ]]; then
+            echo 'FAIL: TCR_PUBLISH_CONFIGURATION' >&2
             exit 1
           fi
-          digest=$(sed -nE "s/^$tag: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p" image-push.log)
+
+          transport_status() {
+            local rc="$1" log="$2"
+            if grep -Eiq \
+                 -e 'unauthorized|authentication required|authorization failed|access denied|(^|[[:space:]])denied:' \
+                 -e 'insufficient.scope|incorrect username or password|no basic auth credentials|403[[:space:]]+forbidden' \
+                 "$log"; then
+              echo AUTH
+            elif [[ "$rc" == 124 ]] ||
+                 { [[ "$rc" == 137 ]] && grep -Eq '^timeout: sending signal (TERM|KILL)' "$log"; }; then
+              echo TIMEOUT
+            elif grep -Eiq \
+                 -e 'connection (reset by peer|refused|timed out)|broken pipe|i/o timeout|TLS handshake timeout|context deadline exceeded' \
+                 -e 'temporary failure in name resolution|server misbehaving|(^|[[:space:]:])(unexpected )?EOF[[:space:]]*$' \
+                 -e 'HTTP status( code)?[^[:digit:]]*(429|500|502|503|504)([^[:digit:]]|$)' \
+                 -e '429[[:space:]]+too many requests|500[[:space:]]+internal server error|502[[:space:]]+bad gateway' \
+                 -e '503[[:space:]]+service unavailable|504[[:space:]]+gateway timeout' \
+                 "$log"; then
+              echo TRANSIENT
+            else
+              echo OTHER
+            fi
+          }
+
+          authenticated=false
+          for attempt in 1 2; do
+            stage=LOGIN
+            rc=0
+            log="image-login-${attempt}.log"
+            if [[ "$authenticated" == false ]]; then
+              if printf '%s\n' "$REGISTRY_TOKEN" |
+                   timeout --verbose --kill-after=5s 60s env -u REGISTRY_TOKEN \
+                     docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin >"$log" 2>&1; then
+                unset REGISTRY_TOKEN
+                authenticated=true
+              else
+                rc=$?
+              fi
+            fi
+            if [[ "$authenticated" == true ]]; then
+              stage=PUSH
+              log="image-push-${attempt}.log"
+              if timeout --verbose --kill-after=5s 12m docker push "$image" >"$log" 2>&1; then
+                break
+              else
+                rc=$?
+              fi
+            fi
+            status=$(transport_status "$rc" "$log")
+            if [[ "$attempt" == 1 && ( "$status" == TRANSIENT || "$status" == TIMEOUT ) ]]; then
+              printf 'RETRY: TCR_%s_%s\n' "$stage" "$status" >&2
+              sleep 5
+            else
+              printf 'FAIL: TCR_%s_%s\n' "$stage" "$status" >&2
+              exit 1
+            fi
+          done
+          digest=$(sed -nE "s/^$tag: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p" "$log")
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo 'FAIL: TEST image digest' >&2
+            echo 'FAIL: TCR_PUSH_DIGEST' >&2
             exit 1
           fi
           printf 'IMAGE_DIGEST=%s\nBASE_IMAGE_DIGEST=%s\nZIP_SHA256=%s\n' \
