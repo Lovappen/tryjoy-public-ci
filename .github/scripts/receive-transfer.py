@@ -8,11 +8,13 @@ import io
 import json
 import os
 import re
+import resource
 import selectors
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import zipfile
@@ -23,9 +25,15 @@ REGCTL_SHA256 = "5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e
 MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 CONFIG = "application/vnd.docker.container.image.v1+json"
 LAYER = "application/vnd.docker.image.rootfs.diff.tar.gzip"
+OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+OCI_CONFIG = "application/vnd.oci.image.config.v1+json"
+OCI_LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
 PART = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
 DIGEST = r"sha256:[0-9a-f]{64}"
 CAPSULE_LIMIT = 16 * 1024 ** 2
+TRANSPORT_DOC_LIMIT = 64 * 1024
+TRANSPORT_LAYER_LIMIT = CAPSULE_LIMIT + 128 * 1024
+TRANSPORT_TAR_LIMIT = CAPSULE_LIMIT + 64 * 1024
 LAYER_LIMIT = 512 * 1024 ** 2
 TAR_LIMIT = 1024 ** 3
 WINDOW_LOG = 30
@@ -94,27 +102,35 @@ def check_descriptor(descriptor, media_type, limit):
     require(bounded_int(descriptor["size"], limit))
 
 
-def read_manifest(raw, digest):
+def read_manifest(raw, digest, transport=False):
     require(hash_bytes(raw) == digest, "DIGEST_MISMATCH")
     obj = json_object(raw)
     require(set(obj) == {"schemaVersion", "mediaType", "config", "layers"})
     require(type(obj["schemaVersion"]) is int and obj["schemaVersion"] == 2)
-    require(obj["mediaType"] == MANIFEST)
-    check_descriptor(obj["config"], CONFIG, CAPSULE_LIMIT)
+    media_type = obj["mediaType"]
+    require(media_type == MANIFEST or (transport and media_type == OCI_MANIFEST))
+    config_type, layer_type = (OCI_CONFIG, OCI_LAYER) if media_type == OCI_MANIFEST else (CONFIG, LAYER)
+    check_descriptor(obj["config"], config_type, TRANSPORT_DOC_LIMIT if transport else CAPSULE_LIMIT)
     layers = obj["layers"]
     require(isinstance(layers, list) and 0 < len(layers) <= 128)
+    require(not transport or len(layers) == 1)
     seen = {}
     for layer in layers:
-        check_descriptor(layer, LAYER, LAYER_LIMIT)
+        check_descriptor(layer, layer_type, TRANSPORT_LAYER_LIMIT if transport else LAYER_LIMIT)
         require(seen.setdefault(layer["digest"], layer["size"]) == layer["size"])
     return obj["config"], layers
 
 
-def config_diff_ids(raw, descriptor, layers):
+def config_diff_ids(raw, descriptor, layers, transport=False):
     require(len(raw) == descriptor["size"], "SIZE_MISMATCH")
     require(hash_bytes(raw) == descriptor["digest"], "DIGEST_MISMATCH")
     obj = json_object(raw)
     require(obj.get("os") == "linux" and obj.get("architecture") == "amd64")
+    if transport:
+        runtime = obj.get("config")
+        require(isinstance(runtime, dict))
+        require(all(runtime.get(key) in (None, []) for key in ("Entrypoint", "Cmd", "OnBuild")))
+        require(runtime.get("Healthcheck") in (None, {"Test": ["NONE"]}))
     rootfs = obj.get("rootfs")
     require(isinstance(rootfs, dict) and rootfs.get("type") == "layers")
     diff_ids = rootfs.get("diff_ids")
@@ -144,13 +160,18 @@ def unpack(raw):
     return result
 
 
-def command(argv, limit, source=None, destination=None, missing_prefix=None, env=None, timeout=300):
+def command(argv, limit, source=None, destination=None, missing_prefix=None, env=None,
+            timeout=300, file_limit=None):
     """Keep subprocess output bounded and private, including error output."""
     output = io.BytesIO() if destination is None else destination
     errors = bytearray()
     received = 0
     deadline = time.monotonic() + timeout
+    def limit_output_files():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+
     with subprocess.Popen(argv, env=env,
+                          preexec_fn=limit_output_files if file_limit is not None else None,
                           stdin=source if source is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
@@ -201,23 +222,19 @@ class Registry:
         # Suppress ordinary regctl warnings at source. Any remaining stderr fails closed.
         return command([self.client, "--verbosity", "error"] + args, limit, env=self.env, **kwargs)
 
-    def get_blob(self, digest, limit, destination=None, capsule=False):
-        args = ["blob", "get", self.repo, digest, "--format", "raw-body"]
-        if not capsule:
-            return self.call(args, limit, destination=destination)
-        require(destination is None)
-        # A freshly uploaded capsule may take a moment to become visible.
-        for attempt in range(3):
-            try:
-                return self.call(args, limit, timeout=45)
-            except Rejected as error:
-                if attempt == 2 or error.code not in {"HTTP_404", "HTTP_429", "HTTP_5XX"}:
-                    raise
-                time.sleep(attempt + 1)
+    def get_blob(self, digest, limit, destination=None):
+        return self.call(["blob", "get", self.repo, digest, "--format", "raw-body"], limit,
+                         destination=destination)
 
-    def get_manifest(self, digest):
+    def get_manifest(self, digest, limit=CAPSULE_LIMIT):
         return self.call(["manifest", "get", self.repo + "@" + digest, "--format", "raw-body"],
-                         CAPSULE_LIMIT)
+                         limit)
+
+    def copy_transport(self, digest, directory, file_limit):
+        # The source is digest-pinned and prevalidated as one image with no external
+        # descriptors. Do not enable referrers, digest tags, or external layers.
+        self.call(["image", "copy", self.repo + "@" + digest, "ocidir://" + directory + ":transport"],
+                  timeout=120, file_limit=file_limit)
 
     def blob_exists(self, descriptor):
         digest = descriptor["digest"]
@@ -371,6 +388,80 @@ def layer_diff_id(stream, expected, output=None):
     require(size > 0 and digest == expected)
 
 
+def check_blob(data, descriptor):
+    require(len(data) == descriptor["size"], "SIZE_MISMATCH")
+    require(hash_bytes(data) == descriptor["digest"], "DIGEST_MISMATCH")
+
+
+def transport_blobs(stage, registry, transport_digest, config, layer):
+    try:
+        stage("TRANSPORT_CONFIG_GET")
+        config_raw = registry.get_blob(config["digest"], config["size"])
+        stage("TRANSPORT_LAYER_GET")
+        layer_raw = registry.get_blob(layer["digest"], layer["size"])
+        return config_raw, layer_raw
+    except Rejected as error:
+        if error.code not in {"HTTP_404", "HTTP_5XX", "CLIENT_ERROR", "CLIENT_FORMAT"}:
+            raise
+
+    stage("TRANSPORT_COPY")
+    with tempfile.TemporaryDirectory() as work:
+        registry.copy_transport(transport_digest, work,
+                                max(TRANSPORT_DOC_LIMIT, config["size"], layer["size"]))
+        stage("TRANSPORT_LAYOUT")
+        blob_dir = os.path.join(work, "blobs", "sha256")
+        manifest_name = transport_digest[7:]
+        config_name = config["digest"][7:]
+        layer_name = layer["digest"][7:]
+        require(set(os.listdir(blob_dir)) == {manifest_name, config_name, layer_name})
+
+        def read(name, limit):
+            path = os.path.join(blob_dir, name)
+            require(not os.path.islink(path) and os.path.isfile(path))
+            with open(path, "rb") as blob:
+                raw = blob.read(limit + 1)
+            require(len(raw) <= limit, "SIZE_LIMIT")
+            return raw
+
+        require(hash_bytes(read(manifest_name, TRANSPORT_DOC_LIMIT)) == transport_digest,
+                "DIGEST_MISMATCH")
+        return read(config_name, config["size"]), read(layer_name, layer["size"])
+
+
+def transport_capsule(stage, registry, transport_digest, capsule_digest):
+    stage("TRANSPORT_MANIFEST_GET")
+    raw = registry.get_manifest(transport_digest, TRANSPORT_DOC_LIMIT)
+    stage("TRANSPORT_MANIFEST")
+    config, layers = read_manifest(raw, transport_digest, transport=True)
+    layer = layers[0]
+    config_raw, layer_raw = transport_blobs(stage, registry, transport_digest, config, layer)
+    stage("TRANSPORT_CONFIG")
+    diff_id, = config_diff_ids(config_raw, config, layers, transport=True)
+    stage("TRANSPORT_LAYER")
+    check_blob(layer_raw, layer)
+    with gzip.GzipFile(fileobj=io.BytesIO(layer_raw), mode="rb") as compressed:
+        raw_tar = compressed.read(TRANSPORT_TAR_LIMIT + 1)
+    require(len(raw_tar) <= TRANSPORT_TAR_LIMIT, "SIZE_LIMIT")
+    require(hash_bytes(raw_tar) == diff_id, "DIGEST_MISMATCH")
+
+    stage("TRANSPORT_TAR")
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as archive:
+        member = archive.next()
+        require(member is not None and member.name == "handoff.zip")
+        require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE))
+        require(member.mode & 0o7111 == 0 and not member.linkname and not member.sparse)
+        require(not archive.pax_headers and set(member.pax_headers) <= {"atime", "ctime", "mtime"})
+        require(bounded_int(member.size, CAPSULE_LIMIT), "SIZE_LIMIT")
+        end = member.offset_data + member.size
+        padded_end = (end + 511) // 512 * 512
+        require(512 <= member.offset_data and padded_end + 1024 <= len(raw_tar))
+        require(len(raw_tar) % 512 == 0 and not any(raw_tar[end:]))
+        capsule = raw_tar[member.offset_data:end]
+    stage("CAPSULE_DIGEST")
+    require(hash_bytes(capsule) == capsule_digest, "DIGEST_MISMATCH")
+    return capsule
+
+
 def execution_context(mode, run_id):
     if mode == "--verify-only":
         require(os.environ.get("GITHUB_ACTIONS") == "true")
@@ -388,22 +479,19 @@ def execution_context(mode, run_id):
 
 
 def run(stage, args, config_path):
-    require(len(args) == 6)
-    mode, repo, run_id, source_sha, capsule_digest, target_digest = args
+    require(len(args) == 7)
+    mode, repo, run_id, source_sha, capsule_digest, target_digest, transport_digest = args
     require(mode in ("--verify-only", "--forward"))
     require(matches(re.escape(HOST) + "/" + PART + "/" + PART, repo) and len(repo) <= 255)
     require(matches(r"[0-9]{1,30}", run_id) and matches(r"[0-9a-f]{40}", source_sha))
-    require(matches(DIGEST, capsule_digest) and matches(DIGEST, target_digest), "DIGEST_FORMAT")
+    require(all(matches(DIGEST, digest) for digest in (capsule_digest, target_digest, transport_digest)),
+            "DIGEST_FORMAT")
     tag = "test-{}-{}".format(source_sha, run_id)
     stage("CONTEXT")
     execution_context(mode, run_id)
     registry = Registry(repo, config_path)
 
-    stage("CAPSULE_GET")
-    capsule = registry.get_blob(capsule_digest, CAPSULE_LIMIT, capsule=True)
-    require(capsule, "EMPTY_BODY")
-    stage("CAPSULE_DIGEST")
-    require(hash_bytes(capsule) == capsule_digest, "DIGEST_MISMATCH")
+    capsule = transport_capsule(stage, registry, transport_digest, capsule_digest)
     stage("CAPSULE_ZIP")
     parts = unpack(capsule)
     stage("CAPSULE_METADATA")
@@ -551,6 +639,8 @@ def main():
             code = error.code
         elif isinstance(error, zipfile.BadZipFile):
             code = "ZIP_INVALID"
+        elif isinstance(error, tarfile.TarError):
+            code = "TAR_INVALID"
         elif isinstance(error, (ValueError, UnicodeError)):
             code = "INVALID_FORMAT"
         elif isinstance(error, OSError):
