@@ -17,6 +17,11 @@ on:
         type: boolean
         default: false
 
+      prepare_relay:
+        description: Prepare and verify a private TEST transfer capsule without publishing an image
+        type: boolean
+        default: false
+
 permissions: {}
 
 env:
@@ -42,6 +47,7 @@ jobs:
           CHATBOT_SHA: ${{ inputs.chatbot_sha }}
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
+          PREPARE_RELAY: ${{ inputs.prepare_relay }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
         run: |
           set -euo pipefail
@@ -51,11 +57,18 @@ jobs:
             echo 'FAIL: execution guard' >&2
             exit 1
           fi
-          if [[ "$PUBLISH_TEST_IMAGE" == true && "$MEASURE_TRANSFER" == true ]]; then
-            echo 'FAIL: TEST image publication and measurement are mutually exclusive' >&2
+          if [[ ( "$PUBLISH_TEST_IMAGE" == true && "$MEASURE_TRANSFER" == true ) ||
+                ( "$PREPARE_RELAY" == true &&
+                  ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ) ) ]]; then
+            echo 'FAIL: TEST image modes are mutually exclusive' >&2
             exit 1
           fi
-          if [[ ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ) &&
+          if [[ "$PREPARE_RELAY" == true &&
+                ( "$GITHUB_ACTOR" != LincolnTryJoy || "$GITHUB_TRIGGERING_ACTOR" != LincolnTryJoy ) ]]; then
+            echo 'FAIL: relay actor guard' >&2
+            exit 1
+          fi
+          if [[ ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ) &&
                 ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" ||
                   ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
             echo 'FAIL: TEST image mode requires the pinned commit and a new run' >&2
@@ -87,7 +100,7 @@ jobs:
           }
 
           chatbot_tree=''
-          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ]]; then
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]]; then
             chatbot_tree="$TEST_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
@@ -106,6 +119,7 @@ jobs:
         env:
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
+          PREPARE_RELAY: ${{ inputs.prepare_relay }}
         run: |
           set -euo pipefail
           umask 077
@@ -229,7 +243,7 @@ jobs:
             ChatContextBudgetAblationTest
             ChatContextAssemblerQuarantineTest
           )
-          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ]] ||
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]] ||
              [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
                        -name MemoryEvidenceRankerTest.java -print -quit)" ]]; then
             tests+=(MemoryEvidenceRankerTest)
@@ -275,7 +289,7 @@ jobs:
           fi
           echo 'PASS: required test reports and budget metrics'
 
-          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ]]; then
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]]; then
             run_maven test-image-package chatbot -nsu -pl tryfun-chatbot-server -am \
               "${shared_versions[@]}" -DskipTests package
             zip=chatbot/tryfun-chatbot-server/target/tryfun-chatbot-server.zip
@@ -292,7 +306,7 @@ jobs:
           fi
 
       - name: Pull the private Java 8 base and build the TEST image
-        if: ${{ (inputs.publish_test_image || inputs.measure_transfer) && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        if: ${{ (inputs.publish_test_image || inputs.measure_transfer || inputs.prepare_relay) && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         env:
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
@@ -374,7 +388,7 @@ jobs:
           fi
 
       - name: Push the run-specific TEST image
-        if: ${{ inputs.publish_test_image && !inputs.measure_transfer && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        if: ${{ inputs.publish_test_image && !inputs.measure_transfer && !inputs.prepare_relay && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         env:
           REGISTRY_USER: ${{ vars.TCR_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
@@ -578,7 +592,7 @@ jobs:
             "$digest" "$(<base-digest)" "$(<zip-sha256)"
 
       - name: Measure TEST image transfer size without publishing
-        if: ${{ inputs.measure_transfer && !inputs.publish_test_image && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
+        if: ${{ inputs.measure_transfer && !inputs.publish_test_image && !inputs.prepare_relay && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
         run: |
           set -euo pipefail
           umask 077
@@ -726,6 +740,123 @@ jobs:
           grep -Ex 'TRANSFER_SIZE baseline_jar_bytes=[0-9]+ candidate_jar_bytes=[0-9]+ delta_bytes=[0-9]+ delta_pct=[0-9]+\.[0-9]{2} lib_reused_bytes=[0-9]+ lib_changed_or_added_bytes=[0-9]+' transfer-measure.log
           grep -Ex 'TRANSFER_BLOB compressed_bytes=[0-9]+ patch_bytes=[0-9]+ ratio=[0-9]+\.[0-9]{6}' transfer-measure.log
           echo 'PASS: last-layer DiffIDs and JAR and blob reconstruction cmp and SHA-256'
+
+      - name: Prepare and verify the private TEST transfer capsule
+        if: >-
+          inputs.prepare_relay && !inputs.publish_test_image && !inputs.measure_transfer &&
+          inputs.chatbot_sha == env.TEST_CHATBOT_SHA &&
+          github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+          github.run_attempt == 1
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          (
+            stage=GUARD
+            trap 'printf "FAIL: RELAY_%s\n" "$stage" >&3' ERR
+            registry_host=$(<registry-host)
+            repository=$(<image-repository)
+            component='[a-z0-9]+([._-][a-z0-9]+)*'
+            [[ "$registry_host" == ccr.ccs.tencentyun.com &&
+               "$repository" =~ ^ccr\.ccs\.tencentyun\.com/$component/$component$ &&
+               "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
+               "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ &&
+               -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+            export -n REGISTRY_USER REGISTRY_TOKEN
+
+            stage=CI_SCRIPTS
+            git init --bare --quiet relay-ci.git
+            git --git-dir=relay-ci.git -c credential.helper= -c http.sslVerify=true \
+              -c http.followRedirects=false fetch --quiet --depth=1 --no-tags \
+              https://github.com/Lovappen/tryjoy-public-ci.git "$GITHUB_SHA"
+            [[ "$(git --git-dir=relay-ci.git rev-parse --verify 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]]
+            for script in prepare-transfer.py receive-transfer.py; do
+              git --git-dir=relay-ci.git show "$GITHUB_SHA:.github/scripts/$script" >"$script"
+              [[ -s "$script" ]]
+            done
+            rm -rf -- relay-ci.git
+
+            stage=REGCTL
+            mkdir regctl-tool
+            curl --disable -fsSL --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 90 \
+              'https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64' \
+              -o regctl-tool/regctl
+            printf '%s  regctl-tool/regctl\n' '5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4' |
+              sha256sum --check --status
+            chmod 0500 regctl-tool/regctl
+            export PATH="$PWD/regctl-tool:$PATH"
+            export DOCKER_CONFIG
+            DOCKER_CONFIG=$(mktemp -d "$PWD/relay-auth.XXXXXX")
+            export REGCTL_CONFIG="$DOCKER_CONFIG/regctl.json"
+            trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+
+            stage=LOGIN
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              timeout --kill-after=5s 60s env -u REGISTRY_TOKEN \
+                docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin
+            unset REGISTRY_TOKEN REGISTRY_USER
+
+            stage=BASELINE
+            base_digest=sha256:9755435e36208d67f4c2ffb931a36e73a41251ab21ff9da9d48d483ea9998299
+            baseline="$repository@$base_digest"
+            candidate="$repository:test-$TEST_CHATBOT_SHA-$GITHUB_RUN_ID"
+            timeout --kill-after=5s 60s regctl manifest get "$baseline" --format raw-body >base-manifest.json
+            printf '%s  base-manifest.json\n' "${base_digest#sha256:}" | sha256sum --check --status
+            timeout --kill-after=5s 5m docker pull --platform linux/amd64 "$baseline"
+
+            stage=IMAGE_SAVE
+            baseline_id=$(docker image inspect --format '{{.Id}}' "$baseline")
+            candidate_id=$(docker image inspect --format '{{.Id}}' "$candidate")
+            [[ "$baseline_id" =~ ^sha256:[0-9a-f]{64}$ && "$candidate_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+            timeout --kill-after=5s 5m docker image save --output baseline-image.tar "$baseline_id"
+            timeout --kill-after=5s 5m docker image save --output candidate-image.tar "$candidate_id"
+
+            stage=CAPSULE_PREPARE
+            timeout --kill-after=5s 10m python3 prepare-transfer.py \
+              baseline-image.tar candidate-image.tar base-manifest.json "$GITHUB_RUN_ID" \
+              "$TEST_CHATBOT_SHA" handoff.zip >relay-prepare.out
+            mapfile -t receipt <relay-prepare.out
+            [[ "${#receipt[@]}" == 2 ]]
+            ready_pattern='^TRANSFER_READY capsule_bytes=([0-9]{1,8}) layer_bytes=[0-9]+ patch_bytes=[0-9]+$'
+            [[ "${receipt[0]}" =~ $ready_pattern ]]
+            capsule_bytes=$(stat -c '%s' -- handoff.zip)
+            [[ "${BASH_REMATCH[1]}" == "$capsule_bytes" ]]
+            (( capsule_bytes > 0 && capsule_bytes <= 16 * 1024 * 1024 ))
+            [[ "${receipt[1]}" =~ ^TARGET_DIGEST=(sha256:[0-9a-f]{64})$ ]]
+            target_digest="${BASH_REMATCH[1]}"
+            capsule_hash=$(sha256sum <handoff.zip)
+            capsule_digest="sha256:${capsule_hash%% *}"
+
+            stage=CAPSULE_PUT
+            pushed_digest=$(timeout --kill-after=5s 5m regctl blob put "$repository" \
+              --digest "$capsule_digest" <handoff.zip)
+            [[ "$pushed_digest" == "$capsule_digest" ]]
+
+            stage=CAPSULE_VERIFY
+            if ! timeout --kill-after=5s 10m python3 receive-transfer.py --verify-only "$repository" \
+                  "$GITHUB_RUN_ID" "$TEST_CHATBOT_SHA" "$capsule_digest" "$target_digest" \
+                  >relay-verify.out; then
+              printf '%s\n' 'FAIL: RELAY_CAPSULE_VERIFY' >&3
+              if IFS= read -r verify_failure <relay-verify.out; then
+                case "$verify_failure" in
+                'TRANSFER_FAILED stage=ARGUMENTS'|'TRANSFER_FAILED stage=CONTEXT'|\
+                'TRANSFER_FAILED stage=REGISTRY_PREFLIGHT'|\
+                'TRANSFER_FAILED stage=CAPSULE'|'TRANSFER_FAILED stage=BASELINE'|\
+                'TRANSFER_FAILED stage=PARENTS'|'TRANSFER_FAILED stage=SEED'|\
+                'TRANSFER_FAILED stage=RESTORE')
+                  printf '%s\n' "$verify_failure" >&3
+                  ;;
+                esac
+              fi
+              exit 1
+            fi
+            printf '%s\n' "${receipt[@]}" "CAPSULE_DIGEST=$capsule_digest" >&3
+          ) 3>&1 >relay-private.log 2>&1
 
       - name: Clean ephemeral workspace
         if: always()
