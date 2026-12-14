@@ -27,6 +27,8 @@ permissions: {}
 env:
   TEST_CHATBOT_SHA: 4de7585cedc575093a56e8a189974f17978b50a4
   TEST_CHATBOT_TREE: 6a095cc52f14823e10f8189af504d1ff062713ef
+  COMPAT_CHATBOT_SHA: '75cec6ffdda88f8bed71fa55687e01987b99b692'
+  COMPAT_CHATBOT_TREE: 'ffaa9318b89c244e865add9ad349c6e915cd7846'
 
 jobs:
   verify:
@@ -100,7 +102,19 @@ jobs:
           }
 
           chatbot_tree=''
-          if [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" ]]; then
+          if [[ "${CHATBOT_SHA,,}" == "$COMPAT_CHATBOT_SHA" ]]; then
+            if [[ "$CHATBOT_SHA" != "$COMPAT_CHATBOT_SHA" ||
+                  "$COMPAT_CHATBOT_SHA" == "$TEST_CHATBOT_SHA" ||
+                  "$COMPAT_CHATBOT_SHA" =~ ^0{40}$ ||
+                  ! "$COMPAT_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ ||
+                  "$COMPAT_CHATBOT_TREE" =~ ^0{40}$ ||
+                  "$PUBLISH_TEST_IMAGE" != false || "$MEASURE_TRANSFER" != false ||
+                  "$PREPARE_RELAY" != false ]]; then
+              echo 'FAIL: pinned compatibility mode' >&2
+              exit 1
+            fi
+            chatbot_tree="$COMPAT_CHATBOT_TREE"
+          elif [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" ]]; then
             if [[ ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
               echo 'FAIL: pinned candidate tree' >&2
               exit 1
@@ -335,7 +349,7 @@ jobs:
             tests+=(MemoryEvidenceRankerTest)
           fi
           compat_tests=()
-          if [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" &&
+          if [[ ( "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ) &&
                 "$PUBLISH_TEST_IMAGE" == false && "$MEASURE_TRANSFER" == false && "$PREPARE_RELAY" == false ]]; then
             compat_tests=(
               DifyMessageSseListenerTest
@@ -353,6 +367,9 @@ jobs:
               ChatbotTurnJdbcReliabilityTest
               ChatbotTurnManagerMapperJdbcReliabilityTest
             )
+            if [[ "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ]]; then
+              compat_tests+=(DifySseDrainCompatibilityTest)
+            fi
             tests+=("${compat_tests[@]}")
           fi
           compat_test_count=${#compat_tests[@]}
