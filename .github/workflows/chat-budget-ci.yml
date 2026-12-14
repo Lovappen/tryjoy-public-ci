@@ -145,17 +145,22 @@ jobs:
           XML
 
           report_focused_failure_lines() {
-            python3 - "$work/maven.log" "$work/chatbot/tryfun-chatbot-server/target/surefire-reports" 2>/dev/null <<'PY'
+            local maven_status="$1"
+            python3 - "$work/maven.log" "$work/chatbot/tryfun-chatbot-server/target/surefire-reports" \
+              "$maven_status" "${compat_tests[@]}" 2>/dev/null <<'PY'
           import re
           import sys
           import xml.etree.ElementTree as ET
+          from collections import Counter
           from pathlib import Path
 
+          compat = {name: code for code, name in enumerate(sys.argv[4:], start=8)}
           test_classes = {
               "ChatContextAssemblerTest": 1,
               "ChatContextBudgetAblationTest": 2,
               "ChatContextAssemblerQuarantineTest": 3,
               "MemoryEvidenceRankerTest": 4,
+              **compat,
           }
           classes = {
               **test_classes,
@@ -168,41 +173,117 @@ jobs:
               rf"^\[ERROR\] [^\r\n]*/({names})\.java:\[([1-9][0-9]{{0,5}}),[0-9]+\]"
           )
           frame = re.compile(
-              rf"(?m)^\s*at com\.tryfun\.chatbot\.(?:manager|sdk\.config)\."
+              rf"(?m)^\s*at com\.tryfun\.chatbot\.(?:[\w$]+\.)*"
               rf"({names})(?:\$[\w$]+)?\.[\w$<>]+\(\1\.java:([1-9][0-9]{{0,5}})\)$"
           )
+          # Maven reason codes: dependency 1, compilation 2, OOM/kill 3,
+          # Surefire fork 4, test failure 5, unclassified 6.
+          reasons = {
+              1: re.compile(r"Could not resolve (?:dependencies|artifact)|Non-resolvable parent POM|"
+                            r"PluginResolutionException|DependencyResolutionException|"
+                            r"Could not transfer artifact|Failed to collect dependencies"),
+              2: re.compile(r"COMPILATION ERROR|Compilation failure|maven-compiler-plugin:.*:(?:testCompile|compile) "),
+              3: re.compile(r"OutOfMemoryError|Java heap space|GC overhead limit exceeded|"
+                            r"unable to create (?:new )?native thread|Process Exit Code: 137"),
+              4: re.compile(r"forked VM terminated without properly saying goodbye|"
+                            r"SurefireBooterForkException|There was an error in the forked process"),
+              5: re.compile(r"There are test failures|Failures: [1-9][0-9]*|Errors: [1-9][0-9]*"),
+          }
+          # Suite codes: missing 1, invalid/duplicate 2, no execution 3,
+          # assertion failure 4, test error 5, other test failure 6.
+          assertions = {"AssertionError", "AssertionFailedError", "MultipleFailuresError",
+                        "ComparisonFailure", "ArgumentsAreDifferent", "WantedButNotInvoked",
+                        "TooManyActualInvocations", "TooFewActualInvocations", "NeverWantedButInvoked"}
+          exception_types = {
+              "NullPointerException": 1,
+              "IllegalStateException": 2,
+              "IllegalArgumentException": 3,
+              "SQLException": 4,
+              "OutOfMemoryError": 5,
+              "TimeoutException": 6,
+          }
           locations = set()
+          detected = {3} if sys.argv[3] == "137" else set()
           with Path(sys.argv[1]).open(encoding="utf-8", errors="replace") as log:
               for line in log:
                   match = compiler.match(line)
                   if match:
                       locations.add((classes[match[1]], int(match[2])))
+                      detected.add(2)
+                  if compat and line.startswith("[ERROR]"):
+                      detected.update(code for code, pattern in reasons.items() if pattern.search(line))
           reports = Path(sys.argv[2])
-          for name in test_classes:
-              for report in reports.glob(f"TEST-*.{name}.xml"):
+          passed_suites = passed_cases = 0
+          for name, code in test_classes.items():
+              files = list(reports.glob(f"TEST-*.{name}.xml"))
+              if name in compat and len(files) != 1:
+                  print(f"COMPAT_SUITE {code} {1 if not files else 2} 1")
+                  continue
+              for report in files:
                   try:
                       suite = ET.parse(report).getroot()
-                  except ET.ParseError:
+                      if name in compat:
+                          tests = int(suite.attrib["tests"])
+                          skipped, failures, errors = (
+                              int(suite.attrib.get(field, 0)) for field in ("skipped", "failures", "errors")
+                          )
+                          executed = tests - skipped
+                          if suite.tag != "testsuite" or min(tests, skipped, failures, errors) < 0 \
+                                  or executed < failures + errors:
+                              raise ValueError
+                  except (ET.ParseError, OSError, KeyError, ValueError):
+                      if name in compat:
+                          print(f"COMPAT_SUITE {code} 2 1")
                       continue
-                  for issue in (*suite.findall("./testcase/failure"), *suite.findall("./testcase/error")):
+                  failure_nodes = suite.findall("./testcase/failure")
+                  error_nodes = suite.findall("./testcase/error")
+                  for issue in (*failure_nodes, *error_nodes):
                       for match in frame.finditer(issue.text or ""):
                           locations.add((classes[match[1]], int(match[2])))
-          for code, line_number in sorted(locations)[:20]:
-              print(f"FOCUSED_FAILURE_LINE {code} {line_number}")
+                  if name in compat:
+                      if not executed:
+                          print(f"COMPAT_SUITE {code} 3 1")
+                      assertion_count = sum(
+                          (node.get("type") or "").rsplit(".", 1)[-1] in assertions
+                          for node in failure_nodes
+                      )
+                      other_failures = failures - assertion_count
+                      for kind, count in ((4, assertion_count), (5, errors), (6, other_failures)):
+                          if count > 0:
+                              print(f"COMPAT_SUITE {code} {kind} {count}")
+                      types = Counter(exception_types.get((node.get("type") or "").rsplit(".", 1)[-1], 7)
+                                      for node in error_nodes)
+                      for kind, count in sorted(types.items()):
+                          print(f"COMPAT_EXCEPTION {code} {kind} {count}")
+                      passed_suites += int(executed > 0 and failures + errors == 0)
+                      passed_cases += executed - failures - errors
+                      if failures or errors:
+                          detected.add(5)
+          line_limit = Counter()
+          sorted_locations = sorted(locations)
+          for code, line_number in (sorted_locations if compat else sorted_locations[:20]):
+              if not compat or line_limit[code] < 5:
+                  print(f"FOCUSED_FAILURE_LINE {code} {line_number}")
+                  line_limit[code] += 1
+          if compat:
+              for code in sorted(detected or {6}):
+                  print(f"COMPAT_REASON {code}")
+              print(f"COMPAT_PASSED {passed_suites} {passed_cases}")
           PY
           }
 
           run_maven() {
-            local stage="$1" directory="$2"
+            local stage="$1" directory="$2" status=0
             shift 2
-            if ! (
+            (
               cd "$directory" &&
               env -i PATH="$PATH" JAVA_HOME="$JAVA_HOME" HOME="$work" LANG=C.UTF-8 \
                 mvn -B -ntp -s "$work/settings.xml" "-Dmaven.repo.local=$work/m2" \
                 -Dmaven.wagon.http.retryHandler.count=3 "$@"
-            ) >"$work/maven.log" 2>&1; then
+            ) >"$work/maven.log" 2>&1 || status=$?
+            if (( status != 0 )); then
               if [[ "$stage" == focused-tests ]]; then
-                report_focused_failure_lines || true
+                report_focused_failure_lines "$status" || true
               fi
               echo "FAIL: $stage" >&2
               exit 1
@@ -253,7 +334,7 @@ jobs:
                        -name MemoryEvidenceRankerTest.java -print -quit)" ]]; then
             tests+=(MemoryEvidenceRankerTest)
           fi
-          compat_test_count=0
+          compat_tests=()
           if [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" &&
                 "$PUBLISH_TEST_IMAGE" == false && "$MEASURE_TRANSFER" == false && "$PREPARE_RELAY" == false ]]; then
             compat_tests=(
@@ -272,9 +353,9 @@ jobs:
               ChatbotTurnJdbcReliabilityTest
               ChatbotTurnManagerMapperJdbcReliabilityTest
             )
-            compat_test_count=${#compat_tests[@]}
             tests+=("${compat_tests[@]}")
           fi
+          compat_test_count=${#compat_tests[@]}
           test_selector=$(IFS=,; echo "${tests[*]}")
           run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
             "${shared_versions[@]}" -Dmaven.test.skip=false -DskipTests=false \
@@ -321,6 +402,9 @@ jobs:
               print(f"PASS: compatibility suites={compat_test_count} cases={compat_cases}")
           PY
           then
+            if (( compat_test_count > 0 )); then
+              report_focused_failure_lines 0 || true
+            fi
             echo 'FAIL: required test reports or budget metrics missing or invalid' >&2
             exit 1
           fi
