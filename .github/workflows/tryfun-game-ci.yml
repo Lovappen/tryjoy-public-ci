@@ -1,0 +1,163 @@
+name: Tryfun Game CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_sha:
+        description: Exact 40-hex commit SHA in Lovappen/tryfun-game
+        required: true
+        type: string
+      test_pattern:
+        description: Maven Surefire -Dtest pattern
+        required: false
+        default: GameWocAntiCheatValidationTest,GameUserInventoryServiceImplTest,InternalInventoryControllerTest
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: tryfun-game-ci-${{ inputs.game_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tryfun-game:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Guard runner state and inputs
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+          GAME_SHA: ${{ inputs.game_sha }}
+          TEST_PATTERN: ${{ inputs.test_pattern }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          [[ "$GAME_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$TEST_PATTERN" =~ ^[A-Za-z0-9_.*,#-]+$ ]]
+          echo 'PASS: execution-guard'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: 7297b6d8cd93a1f53926a7c4b81c66f6126927fa
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-110
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-110-orig
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: f5c52380e7fe1211fb2579185d734a0a6e739ba6
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-111
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-build
+          ref: f77975c344f768d3bf9df91fb75779aec76e735e
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-build-starters
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-project
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-project
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-parent
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-parent
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-activity
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: deps/tryfun-activity
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-game
+          ref: ${{ inputs.game_sha }}
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: target
+
+      - name: Bootstrap upstream dependencies and verify tryfun-game
+        env:
+          TEST_PATTERN: ${{ inputs.test_pattern }}
+        run: |
+          set -euo pipefail
+          set +x
+          SETTINGS_XML="$RUNNER_TEMP/ci-settings.xml"
+          cat >"$SETTINGS_XML" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>gcs-central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+          WORK_LOG="$RUNNER_TEMP/mvn.log"
+          run_mvn() {
+            local label="$1"
+            shift
+            if mvn -B -ntp -s "$SETTINGS_XML" -Dmaven.wagon.http.retryHandler.count=3 "$@" >"$WORK_LOG" 2>&1; then
+              echo "PASS: $label"
+            else
+              echo "FAIL: $label" >&2
+              grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 40 >&2 || true
+              exit 1
+            fi
+          }
+
+          run_mvn "tryfun-build-110" -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
+          run_mvn "tryfun-build-110-orig-starters" -Dmaven.test.skip=true -f deps/tryfun-build-110-orig/tryfun-starters/pom.xml clean install -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk
+          run_mvn "tryfun-build-111" -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
+          run_mvn "tryfun-build-push-114" -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-push -am
+          sed -i 's|<version>1.18.2-SNAPSHOT</version>|<version>1.18.1-SNAPSHOT</version>|' deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml
+          run_mvn "tryfun-metapower-common-181" -Dmaven.test.skip=true -f deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml clean install
+          git -C deps/tryfun-project checkout -- tryfun-metapower/tryfun-metapower-common/pom.xml
+          run_mvn "tryfun-project" -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
+          run_mvn "tryfun-parent-libs" -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core,tryfun-art-sdk,tryfun-toy-sdk -am
+          run_mvn "tryfun-activity-common" -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT clean install -pl tryfun-activity-common -am
+          run_mvn "tryfun-game-test" -nsu -f target/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-toy.version=1.18.1-SNAPSHOT -Dtf-art.version=1.18.1-SNAPSHOT -pl tryfun-game-server -am -DskipTests=false -DfailIfNoTests=false -Dtest="$TEST_PATTERN" test
+
+          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
+          echo "PASS: tryfun-game targeted test ($TEST_PATTERN)"
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- deps target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" >/dev/null 2>&1 || true
