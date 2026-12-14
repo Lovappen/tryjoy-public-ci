@@ -100,7 +100,11 @@ jobs:
           }
 
           chatbot_tree=''
-          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]]; then
+          if [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" ]]; then
+            if [[ ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo 'FAIL: pinned candidate tree' >&2
+              exit 1
+            fi
             chatbot_tree="$TEST_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
@@ -117,6 +121,7 @@ jobs:
 
       - name: Bootstrap dependencies and run focused tests
         env:
+          CHATBOT_SHA: ${{ inputs.chatbot_sha }}
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
@@ -248,6 +253,28 @@ jobs:
                        -name MemoryEvidenceRankerTest.java -print -quit)" ]]; then
             tests+=(MemoryEvidenceRankerTest)
           fi
+          compat_test_count=0
+          if [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" &&
+                "$PUBLISH_TEST_IMAGE" == false && "$MEASURE_TRANSFER" == false && "$PREPARE_RELAY" == false ]]; then
+            compat_tests=(
+              DifyMessageSseListenerTest
+              DifySseErrorMvcTest
+              DifySseHttpHandshakeTest
+              DifySseKeepaliveTest
+              DifyChatServiceCallbackTest
+              ChatbotMessagingEventConsumerReliabilityTest
+              ChatbotDerivedRecoveryServiceTest
+              DifyRecentVisibilityVerificationTest
+              ChatCreditHelperReliabilityTest
+              ChatCreditTransactionTest
+              ChatbotTurnRefundMapperTest
+              ChatbotSessionMapperJdbcReliabilityTest
+              ChatbotTurnJdbcReliabilityTest
+              ChatbotTurnManagerMapperJdbcReliabilityTest
+            )
+            compat_test_count=${#compat_tests[@]}
+            tests+=("${compat_tests[@]}")
+          fi
           test_selector=$(IFS=,; echo "${tests[*]}")
           run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
             "${shared_versions[@]}" -Dmaven.test.skip=false -DskipTests=false \
@@ -255,22 +282,30 @@ jobs:
             -Dmaven.test.redirectTestOutputToFile=true test
 
           # Reactor siblings may have no matches. Require every selected class in the server.
-          if ! python3 - "${tests[@]}" 2>/dev/null <<'PY'
+          if ! python3 - "$compat_test_count" "${tests[@]}" 2>/dev/null <<'PY'
           import re
           import sys
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
           reports = Path("chatbot/tryfun-chatbot-server/target/surefire-reports")
-          for test in sys.argv[1:]:
+          compat_test_count = int(sys.argv[1])
+          tests = sys.argv[2:]
+          compat_cases = 0
+          for index, test in enumerate(tests):
               files = list(reports.glob(f"TEST-*.{test}.xml"))
               if len(files) != 1:
                   sys.exit(1)
               suite = ET.parse(files[0]).getroot()
-              if int(suite.attrib["tests"]) <= int(suite.attrib.get("skipped", 0)):
+              executed = int(suite.attrib["tests"]) - int(suite.attrib.get("skipped", 0))
+              if executed <= 0:
                   sys.exit(1)
               if any(int(suite.attrib.get(field, 0)) for field in ("failures", "errors")):
                   sys.exit(1)
+              if index >= len(tests) - compat_test_count:
+                  if suite.tag != "testsuite":
+                      sys.exit(1)
+                  compat_cases += executed
 
           metrics = [
               line
@@ -282,6 +317,8 @@ jobs:
               sys.exit(1)
           for metric in metrics:
               print(metric.decode("ascii"))
+          if compat_test_count:
+              print(f"PASS: compatibility suites={compat_test_count} cases={compat_cases}")
           PY
           then
             echo 'FAIL: required test reports or budget metrics missing or invalid' >&2
