@@ -153,7 +153,7 @@ jobs:
           run_mvn "tryfun-project" -Dmaven.test.skip=true -f deps/tryfun-project/pom.xml clean install
           run_mvn "tryfun-parent-libs" -Dmaven.test.skip=true -f deps/tryfun-parent/pom.xml clean install -pl tryfun-art-core,tryfun-toy-core,tryfun-art-sdk,tryfun-toy-sdk -am
           run_mvn "tryfun-activity-common" -Dmaven.test.skip=true -f deps/tryfun-activity/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT clean install -pl tryfun-activity-common -am
-          run_mvn "tryfun-game-test" -nsu -f target/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-toy.version=1.18.1-SNAPSHOT -Dtf-art.version=1.18.1-SNAPSHOT -pl tryfun-game-server -am -DskipTests=false -DfailIfNoTests=false -Dtest="$TEST_PATTERN" test
+          run_mvn "tryfun-game-test" -nsu -f target/pom.xml -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -pl tryfun-game-server -am -DskipTests=false -DfailIfNoTests=false -Dtest="$TEST_PATTERN" test
 
           grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
           echo "PASS: tryfun-game targeted test ($TEST_PATTERN)"
