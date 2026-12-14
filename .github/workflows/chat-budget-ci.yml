@@ -27,8 +27,8 @@ permissions: {}
 env:
   TEST_CHATBOT_SHA: 6744ff7c2c0f63c94b2a634e758dc0000de43210
   TEST_CHATBOT_TREE: 06d9cd4e1007ab0793eb85ebb8b99d0e4a03e118
-  COMPAT_CHATBOT_SHA: '1d687d8d7c9bae714f1ed5bccb310ac86d4481c6'
-  COMPAT_CHATBOT_TREE: '72eee60e216c90d36adb7e4f7fe179e1e8f8219d'
+  COMPAT_CHATBOT_SHA: '30d58539426dbefe5e889b29b2158f9198fcafbf'
+  COMPAT_CHATBOT_TREE: '3a1c1d94c12d988a2c49e206b5fbd8a046d87504'
 
 jobs:
   verify:
@@ -122,6 +122,12 @@ jobs:
             chatbot_tree="$TEST_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
+          if [[ "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ]] &&
+             [[ -z "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
+                         -name DifyRocketMqHandoffCompatibilityTest.java -print -quit)" ]]; then
+            echo 'FAIL: pinned broker compatibility suite missing' >&2
+            exit 1
+          fi
           fetch_source tryfun-build 7297b6d8cd93a1f53926a7c4b81c66f6126927fa build-110
           fetch_source tryfun-build 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6 build-original
           fetch_source tryfun-build 4efed826a3fc01dbfb192255a56c2efaed4a6e3e build-sr1
@@ -370,10 +376,60 @@ jobs:
             )
             tests+=("${compat_tests[@]}")
           fi
+          broker_args=()
+          if [[ "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" &&
+                "$PUBLISH_TEST_IMAGE" == false && "$MEASURE_TRANSFER" == false && "$PREPARE_RELAY" == false ]]; then
+            broker_test=DifyRocketMqHandoffCompatibilityTest
+            compat_tests+=("$broker_test")
+            tests+=("$broker_test")
+            broker_args+=(-Dchat.broker.compat=true -Dcom.rocketmq.sendMessageWithVIPChannel=false)
+
+            # Docker Hub apache/rocketmq:4.9.6, linux/amd64 image manifest.
+            image=docker.io/apache/rocketmq@sha256:8f71d5bd704b6c23dd7b8e885c0d1ff6b120deb9b0f3b24184c241a09f1a73cc
+            network="chat-broker-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            namesrv="$network-namesrv"
+            broker="$network-broker"
+            cleanup_broker() {
+              timeout -k 2s 15s docker rm -fv "$broker" "$namesrv" >/dev/null 2>&1 || true
+              timeout -k 2s 10s docker network rm "$network" >/dev/null 2>&1 || true
+            }
+            trap cleanup_broker EXIT
+            trap 'exit 1' INT TERM
+
+            if ! (
+              timeout -k 5s 120s docker pull --platform linux/amd64 "$image" &&
+              timeout -k 2s 15s docker network create --driver bridge "$network" &&
+              timeout -k 2s 20s docker run -d --name "$namesrv" --network "$network" \
+                --network-alias namesrv -p 127.0.0.1:9876:9876 \
+                -e "JAVA_OPT_EXT=-Xms256m -Xmx512m -Xmn128m" "$image" sh mqnamesrv &&
+              timeout -k 2s 20s docker run -d --name "$broker" --network "$network" \
+                -p 127.0.0.1:10911:10911 \
+                -e "JAVA_OPT_EXT=-Xms512m -Xmx1g -Xmn256m -XX:MaxDirectMemorySize=512m" \
+                "$image" sh -ec '
+                  printf "%s\n" brokerIP1=127.0.0.1 autoCreateTopicEnable=true >/tmp/broker.conf
+                  exec sh mqbroker -n namesrv:9876 -c /tmp/broker.conf
+                '
+            ) >/dev/null 2>&1; then
+              echo 'FAIL: broker compatibility startup' >&2
+              exit 1
+            fi
+            if ! timeout -k 2s 75s bash -c '
+              until (echo >/dev/tcp/127.0.0.1/9876) &&
+                    (echo >/dev/tcp/127.0.0.1/10911) &&
+                    timeout -k 1s 8s docker exec "$1" sh mqadmin clusterList -n namesrv:9876 |
+                      grep -F "127.0.0.1:10911" >/dev/null; do
+                sleep 2
+              done
+            ' bash "$broker" >/dev/null 2>&1; then
+              echo 'FAIL: broker compatibility readiness' >&2
+              exit 1
+            fi
+            echo 'PASS: broker compatibility readiness'
+          fi
           compat_test_count=${#compat_tests[@]}
           test_selector=$(IFS=,; echo "${tests[*]}")
           run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
-            "${shared_versions[@]}" -Dmaven.test.skip=false -DskipTests=false \
+            "${shared_versions[@]}" "${broker_args[@]}" -Dmaven.test.skip=false -DskipTests=false \
             "-Dtest=$test_selector" -Dsurefire.failIfNoSpecifiedTests=false \
             -Dmaven.test.redirectTestOutputToFile=true test
 
