@@ -366,10 +366,8 @@ jobs:
               ChatbotSessionMapperJdbcReliabilityTest
               ChatbotTurnJdbcReliabilityTest
               ChatbotTurnManagerMapperJdbcReliabilityTest
+              DifySseDrainCompatibilityTest
             )
-            if [[ "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ]]; then
-              compat_tests+=(DifySseDrainCompatibilityTest)
-            fi
             tests+=("${compat_tests[@]}")
           fi
           compat_test_count=${#compat_tests[@]}
