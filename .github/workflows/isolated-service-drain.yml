@@ -1,0 +1,170 @@
+name: Isolated two-replica Service drain
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  DRAIN_SOURCE_SHA: '9cb7bf798c354a2472317d9f4b41bfa0a23d79a1'
+  DRAIN_SOURCE_TREE: '4dc901c1fbb6762924f7432cf58ad2af424fb3fb'
+
+jobs:
+  rehearse:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate execution guard
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ||
+                "$GITHUB_RUN_ATTEMPT" != 1 ||
+                "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hosted ||
+                ! "$DRAIN_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ||
+                ! "$DRAIN_SOURCE_TREE" =~ ^[0-9a-f]{40}$ ||
+                "$DRAIN_SOURCE_SHA" =~ ^0{40}$ || "$DRAIN_SOURCE_TREE" =~ ^0{40}$ ]]; then
+            echo 'FAIL: execution guard' >&2
+            exit 1
+          fi
+
+      - name: Extract pinned rehearsal script
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/isolated-service-drain"
+          if ! mkdir "$work" 2>/dev/null; then
+            echo 'FAIL: work directory' >&2
+            exit 1
+          fi
+          trap 'rm -rf -- "$work/source"' EXIT
+          if ! (
+            [[ -n "$SOURCE_TOKEN" ]] &&
+            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0) &&
+            unset SOURCE_TOKEN &&
+            git init -q --bare "$work/source" &&
+            cd "$work/source" &&
+            timeout -k 5s 120s git -c credential.helper= -c http.followRedirects=false \
+              -c http.extraHeader="Authorization: Basic $auth" \
+              fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-chatbot.git "$DRAIN_SOURCE_SHA" &&
+            unset auth &&
+            [[ "$(git rev-parse FETCH_HEAD)" == "$DRAIN_SOURCE_SHA" ]] &&
+            [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$DRAIN_SOURCE_TREE" ]] &&
+            script=tools/chat-budget/cluster_drain.py &&
+            [[ "$(git ls-tree FETCH_HEAD -- "$script")" =~ ^100(644|755)[[:space:]]blob[[:space:]] ]] &&
+            git show "FETCH_HEAD:$script" >"$work/cluster_drain.py" &&
+            [[ -s "$work/cluster_drain.py" ]]
+          ) >/dev/null 2>&1; then
+            echo 'FAIL: pinned script extraction' >&2
+            exit 1
+          fi
+          echo 'PASS: pinned script extraction'
+
+      - name: Run isolated service rehearsal
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/isolated-service-drain"
+          work="$PWD"
+          mkdir "$work/home" "$work/tmp"
+          export KUBECONFIG="$work/kubeconfig"
+          export KIND_EXPERIMENTAL_PROVIDER=docker
+          node=docker.io/kindest/node:v1.33.1@sha256:050072256b9a903bd914c0b2866828150cb229cea0efe5892e2b644d5dd3b34f
+          fixture=docker.io/library/python@sha256:fbf2c61c22a913e496b04e7cba07834d2b927f92970b5d2b68fdb1f648773474
+
+          if ! (
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-time 90 \
+              https://github.com/kubernetes-sigs/kind/releases/download/v0.29.0/kind-linux-amd64 -o kind &&
+            printf '%s\n' 'c72eda46430f065fb45c5f70e7c957cc9209402ef309294821978677c8fb3284  kind' |
+              sha256sum --check --status &&
+            chmod 700 kind
+          ) >/dev/null 2>&1; then
+            echo 'FAIL: pinned kind binary' >&2
+            exit 1
+          fi
+          if ! (
+            timeout -k 5s 260s ./kind create cluster --name ci-drain --image "$node" \
+              --kubeconfig "$KUBECONFIG" --wait 120s &&
+            [[ "$(kubectl config current-context)" == kind-ci-drain ]] &&
+            timeout -k 5s 120s docker pull --platform linux/amd64 "$fixture" &&
+            docker tag "$fixture" local/ci-drain:fixture &&
+            timeout -k 5s 90s ./kind load docker-image local/ci-drain:fixture --name ci-drain
+          ) >/dev/null 2>&1; then
+            echo 'FAIL: isolated cluster setup' >&2
+            exit 1
+          fi
+          echo 'PASS: isolated cluster setup'
+
+          # Script contract: stdout exactly DRAIN_RESULT PASS followed by one positive
+          # decimal case count (1–9999) and a newline. Stderr may include one
+          # DRAIN_METRIC line per case: direction followed by eight integers.
+          status=0
+          (
+            ulimit -f 2048
+            timeout -k 5s 300s env -i PATH=/usr/local/bin:/usr/bin:/bin \
+              HOME="$work/home" TMPDIR="$work/tmp" LANG=C.UTF-8 KUBECONFIG="$KUBECONFIG" \
+              GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+              python3 -I "$work/cluster_drain.py"
+          ) >"$work/result" 2>"$work/diagnostics" || status=$?
+          if (( status != 0 )); then
+            printf 'FAIL: rehearsal exit=%d\n' "$status" >&2
+            exit 1
+          fi
+          if ! python3 - "$work/result" "$work/diagnostics" 2>/dev/null <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          result = re.fullmatch(rb"DRAIN_RESULT PASS ([1-9][0-9]{0,3})\n", Path(sys.argv[1]).read_bytes())
+          if result is None:
+              sys.exit(1)
+          count = int(result[1])
+          metrics = []
+          pattern = rb"DRAIN_METRIC ([1-9][0-9]{0,3})((?: (?:0|[1-9][0-9]{0,9})){8})\n"
+          with Path(sys.argv[2]).open("rb") as diagnostics:
+              for line in diagnostics:
+                  if not line.startswith(b"DRAIN_METRIC"):
+                      continue
+                  metric = re.fullmatch(pattern, line)
+                  if metric is None or int(metric[1]) != len(metrics) + 1:
+                      sys.exit(1)
+                  metrics.append((int(metric[1]), *(int(value) for value in metric[2].split())))
+          if len(metrics) != count:
+              sys.exit(1)
+          print(f"PASS: rehearsal cases={count}")
+          for metric in metrics:
+              print("DRAIN_METRIC", *metric)
+          PY
+          then
+            echo 'FAIL: rehearsal result contract' >&2
+            exit 1
+          fi
+
+      - name: Clean isolated runner state
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/isolated-service-drain"
+          status=0
+          if [[ -f "$work/kubeconfig" || -x "$work/kind" ]]; then
+            KUBECONFIG="$work/kubeconfig" KIND_EXPERIMENTAL_PROVIDER=docker \
+              timeout -k 5s 45s "$work/kind" delete cluster --name ci-drain >/dev/null 2>&1 || status=1
+            docker image rm local/ci-drain:fixture >/dev/null 2>&1 || true
+          fi
+          rm -rf -- "$work"
+          if (( status != 0 )); then
+            echo 'FAIL: isolated cluster cleanup' >&2
+            exit 1
+          fi
