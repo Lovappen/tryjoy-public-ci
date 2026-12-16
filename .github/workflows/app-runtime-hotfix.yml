@@ -1,0 +1,214 @@
+name: App runtime hotfix image
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_sha:
+        description: Exact source commit on the base image label
+        required: true
+        type: string
+      base_digest:
+        description: Immutable SHA-256 digest of the base image
+        required: true
+        type: string
+      preflight:
+        description: Check registry login, immutable pull, and base image identity only
+        type: boolean
+        default: true
+      candidate_sha:
+        description: Exact candidate source commit (required when preflight is off)
+        type: string
+      verification_run:
+        description: Successful Tryfun App CI run ID for the candidate
+        type: string
+      push:
+        description: Push an immutable candidate tag to the configured private registry
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: app-runtime-hotfix-${{ inputs.candidate_sha || inputs.base_digest }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE_REPOSITORY: ${{ vars.APP_HOTFIX_IMAGE_REPOSITORY }}
+      REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
+      REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+      BASE_DIGEST: ${{ inputs.base_digest }}
+      BASELINE_SHA: ${{ inputs.baseline_sha }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+    steps:
+      - name: Validate inputs and prepare isolated workspace
+        env:
+          PREFLIGHT: ${{ inputs.preflight }}
+          PUSH: ${{ inputs.push }}
+          RUN_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          [[ -z "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]
+          [[ "$BASELINE_SHA" =~ ^[a-f0-9]{40}$ && "$BASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$REGISTRY" =~ ^[a-z0-9.-]+$ ]]
+          [[ "$IMAGE_REPOSITORY" == "$REGISTRY/"* && "$IMAGE_REPOSITORY" =~ ^[a-z0-9._/-]+$ ]]
+          if [[ "$PREFLIGHT" == true ]]; then
+            [[ "$PUSH" == false ]]
+          else
+            [[ "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ && "$CANDIDATE_SHA" != "$BASELINE_SHA" ]]
+          fi
+          umask 077
+          work="$RUNNER_TEMP/app-runtime-hotfix"
+          mkdir -p "$work/docker" "$work/context"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$work/docker" >> "$GITHUB_ENV"
+          echo 'PASS: input guard'
+
+      - name: Verify successful test run for the exact candidate
+        if: ${{ !inputs.preflight }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.verification_run }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Candidate test run could not be verified" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e \
+            --arg title "App verification $CANDIDATE_SHA hotfix" \
+            '.path == ".github/workflows/tryfun-app-ci.yml" and
+             .head_branch == "main" and .event == "workflow_dispatch" and
+             .status == "completed" and .conclusion == "success" and .display_title == $title'
+          echo 'PASS: exact candidate test run' >&3
+
+      - name: Pull production base image by digest
+        env:
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Private base image login, pull, or identity verification failed" >&3' ERR
+          exec >/dev/null 2>&1
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+          BASE_IMAGE="$IMAGE_REPOSITORY@$BASE_DIGEST"
+          docker pull "$BASE_IMAGE"
+          [[ "$(docker image inspect --format '{{index .Config.Labels "tryfun.git.sha"}}' "$BASE_IMAGE")" == "$BASELINE_SHA" ]]
+          docker image inspect "$BASE_IMAGE" | jq -e --arg base "$BASE_IMAGE" '.[0].RepoDigests | index($base) != null'
+          docker logout "$REGISTRY"
+          echo 'PASS: private immutable base image' >&3
+
+      - uses: actions/checkout@v4
+        if: ${{ !inputs.preflight }}
+        with:
+          persist-credentials: false
+          path: workflow
+
+      - name: Fetch only baseline and exact candidate
+        if: ${{ !inputs.preflight }}
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Private source fetch failed" >&3' ERR
+          exec >/dev/null 2>&1
+          auth="Authorization: Basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+          git init "$WORK/source"
+          cd "$WORK/source"
+          git -c credential.helper= -c http.extraHeader="$auth" fetch --no-tags \
+            https://github.com/Lovappen/tryfun-parent.git \
+            "$BASELINE_SHA:refs/hotfix/baseline" "$CANDIDATE_SHA:refs/hotfix/candidate"
+          git -c core.hooksPath=/dev/null checkout --detach refs/hotfix/candidate
+          [[ "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
+          echo 'PASS: private exact source checkout' >&3
+
+      - uses: actions/setup-java@v4
+        if: ${{ !inputs.preflight }}
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Build class overlay and preserve production jar dependencies
+        if: ${{ !inputs.preflight }}
+        env:
+          APPROVED_PATHS: ${{ vars.APP_HOTFIX_ALLOWED_PATHS }}
+          CORE_SHA256: ${{ vars.APP_HOTFIX_CORE_SHA256 }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Production class overlay or image validation failed" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ "$CORE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          BASE_IMAGE="$IMAGE_REPOSITORY@$BASE_DIGEST"
+          container=""
+          trap 'if [[ -n "$container" ]]; then docker rm -f "$container" || :; fi' EXIT
+          metadata=$(docker run --rm --network none --read-only --entrypoint /bin/bash "$BASE_IMAGE" -c '
+            set -euo pipefail
+            shopt -s nullglob
+            files=(/home/webapps/tryfun-app/tryfun-app-*.jar)
+            [[ ${#files[@]} -eq 1 && -f "${files[0]}" && ! -L "${files[0]}" ]]
+            stat -c "%n %u:%g %a" "${files[0]}"
+          ')
+          read -r jar owner mode <<<"$metadata"
+          [[ "$jar" =~ ^/home/webapps/tryfun-app/tryfun-app-[A-Za-z0-9._-]+\.jar$ ]]
+          [[ "$owner" =~ ^[0-9]+:[0-9]+$ && "$mode" =~ ^[0-7]{3}$ ]]
+          container=$(docker create "$BASE_IMAGE")
+          docker cp "$container:$jar" "$WORK/base.jar"
+          python3 workflow/.github/scripts/overlay-boot-classes.py \
+            --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
+            --output "$WORK/context/hotfix.jar" --core-sha256 "$CORE_SHA256" --allowed-paths "$APPROVED_PATHS"
+          tag="hotfix-${CANDIDATE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            printf 'FROM %s\n' "$BASE_IMAGE"
+            printf 'COPY --chown=%s --chmod=0%s hotfix.jar %s\n' "$owner" "$mode" "$jar"
+            printf 'LABEL tryfun.git.sha=%s tryfun.image.tag=%s\n' "$CANDIDATE_SHA" "$tag"
+          } > "$WORK/context/Dockerfile"
+          docker build --pull=false --network none --tag "app-runtime-hotfix:$CANDIDATE_SHA" "$WORK/context"
+          for image in "$BASE_IMAGE" "app-runtime-hotfix:$CANDIDATE_SHA"; do
+            docker image inspect "$image" | jq -S '.[0] | {
+              Architecture, Os, Variant, layers: .RootFS.Layers,
+              config: (.Config | del(.Labels["tryfun.git.sha"], .Labels["tryfun.image.tag"]))
+            }'
+          done > "$WORK/configs"
+          jq -e -s '
+            (.[0] | del(.layers)) == (.[1] | del(.layers)) and
+            .[0].layers == .[1].layers[:-1]
+          ' "$WORK/configs"
+          echo 'PASS: verified jar, dependency hashes, and runtime image configuration' >&3
+
+      - name: Push private candidate under a new tag
+        if: ${{ inputs.push && !inputs.preflight }}
+        env:
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Private candidate push or verification failed" >&3' ERR
+          exec >/dev/null 2>&1
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+          image="$IMAGE_REPOSITORY:hotfix-${CANDIDATE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if docker buildx imagetools inspect "$image" >"$WORK/tag-inspect" 2>&1; then
+            echo "::error::Private image tag already exists" >&3
+            exit 1
+          fi
+          grep -Eqi 'not found|manifest unknown' "$WORK/tag-inspect"
+          docker tag "app-runtime-hotfix:$CANDIDATE_SHA" "$image"
+          docker push "$image"
+          digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" && !found {print $2; found=1}')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "PASS: private image pushed by digest $digest" >&3
+
+      - name: Clean private workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/app-runtime-hotfix"

@@ -1,4 +1,5 @@
 name: Tryfun App CI
+run-name: App verification ${{ inputs.parent_sha }} ${{ inputs.hotfix_attestation && 'hotfix' || 'standard' }}
 
 on:
   workflow_dispatch:
@@ -12,6 +13,10 @@ on:
         required: false
         default: ArtCharacterDressServiceImplVipTest
         type: string
+      hotfix_attestation:
+        description: Enforce the configured hotfix suite with an isolated local Redis
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -34,6 +39,8 @@ jobs:
           RUN_DEBUG: ${{ runner.debug }}
           PARENT_SHA: ${{ inputs.parent_sha }}
           TEST_PATTERN: ${{ inputs.test_pattern }}
+          HOTFIX_ATTESTATION: ${{ inputs.hotfix_attestation }}
+          HOTFIX_TEST_PATTERN: ${{ vars.APP_HOTFIX_TEST_PATTERN }}
         run: |
           set -euo pipefail
           set +x
@@ -43,6 +50,9 @@ jobs:
           fi
           [[ "$PARENT_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$TEST_PATTERN" =~ ^[A-Za-z0-9_.*,#-]+$ ]]
+          if [[ "$HOTFIX_ATTESTATION" == true ]]; then
+            [[ "$HOTFIX_TEST_PATTERN" =~ ^[A-Za-z0-9_,]+$ && "$TEST_PATTERN" == "$HOTFIX_TEST_PATTERN" ]]
+          fi
           echo 'PASS: execution-guard'
 
       - uses: actions/setup-java@v4
@@ -140,9 +150,32 @@ jobs:
           persist-credentials: false
           path: deps/tryfun-iap
 
+      - name: Start isolated loopback Redis
+        if: ${{ inputs.hotfix_attestation }}
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Isolated Redis setup failed" >&3' ERR
+          exec >/dev/null 2>&1
+          redis_dir="$RUNNER_TEMP/app-ci-redis"
+          umask 077
+          mkdir -p "$redis_dir"
+          if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y redis-server redis-tools
+          fi
+          redis_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          redis-server --bind 127.0.0.1 --port "$redis_port" --protected-mode yes \
+            --save "" --appendonly no --daemonize yes --dir "$redis_dir" \
+            --pidfile "$redis_dir/redis.pid" --logfile "$redis_dir/redis.log"
+          [[ "$(redis-cli -h 127.0.0.1 -p "$redis_port" ping)" == PONG ]]
+          echo "APP_HOTFIX_TEST_REDIS_PORT=$redis_port" >> "$GITHUB_ENV"
+          echo 'PASS: isolated Redis' >&3
+
       - name: Bootstrap upstream dependencies and verify tryfun-app
         env:
           TEST_PATTERN: ${{ inputs.test_pattern }}
+          HOTFIX_ATTESTATION: ${{ inputs.hotfix_attestation }}
         run: |
           set -euo pipefail
           set +x
@@ -167,7 +200,13 @@ jobs:
               echo "PASS: $label"
             else
               echo "FAIL: $label" >&2
-              grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 30 >&2 || true
+              awk '/^\[ERROR\]/ {
+                total++
+                if (match($0, /\[[0-9]+,[0-9]+\]/) && displayed < 10) {
+                  print "Compiler location " substr($0, RSTART, RLENGTH)
+                  displayed++
+                }
+              } END {print "Maven error records: " total+0}' "$WORK_LOG" >&2
               exit 1
             fi
           }
@@ -192,9 +231,35 @@ jobs:
           fi
           run_mvn "tryfun-app-test" -nsu -f target/pom.xml -pl tryfun-app -Dtf-chatbot.version=1.18.0-SNAPSHOT -DskipTests=false -Dtest="$TEST_PATTERN" test
 
-          grep -E '^(Tests run:|Results:)' "$WORK_LOG" | tail -n 20 || true
-          echo "PASS: tryfun-app targeted test ($TEST_PATTERN)"
+          if [[ "$HOTFIX_ATTESTATION" == true ]]; then
+            python3 - <<'PYTHON'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          reports = Path("target/tryfun-app/target/surefire-reports")
+          for suite in os.environ["TEST_PATTERN"].split(","):
+              files = list(reports.glob(f"TEST-*.{suite}.xml"))
+              if len(files) != 1:
+                  raise SystemExit("FAIL: expected test suite report missing or ambiguous")
+              summary = ET.parse(files[0]).getroot()
+              if int(summary.attrib["tests"]) < 1 or any(
+                  int(summary.attrib[status]) for status in ("skipped", "failures", "errors")
+              ):
+                  raise SystemExit("FAIL: required tests were skipped or failed")
+          PYTHON
+          fi
+          awk '/Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+/ {
+            match($0, /Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+/)
+            summary=substr($0, RSTART, RLENGTH)
+          } END {if (length(summary)) print summary}' "$WORK_LOG"
+          echo 'PASS: targeted test'
 
       - name: Clean workspace
         if: always()
-        run: rm -rf -- deps target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" >/dev/null 2>&1 || true
+        run: |
+          if [[ -n "${APP_HOTFIX_TEST_REDIS_PORT:-}" ]]; then
+            redis-cli -h 127.0.0.1 -p "$APP_HOTFIX_TEST_REDIS_PORT" shutdown nosave >/dev/null 2>&1 || true
+          fi
+          rm -rf -- deps target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" \
+            "$RUNNER_TEMP/app-ci-redis" >/dev/null 2>&1 || true
