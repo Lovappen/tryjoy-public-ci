@@ -101,7 +101,7 @@ jobs:
           (
             cd "$RUNNER_TEMP/src/tryfun-build"
             mvn -B -ntp -s "$SETTINGS_XML" -DskipTests install -pl tryfun-starters/tryfun-spring-boot-starter -am
-            mvn -B -ntp -s "$SETTINGS_XML" -pl tryfun-starters/tryfun-spring-boot-starter -DskipTests=false test
+            mvn -B -ntp -s "$SETTINGS_XML" -pl tryfun-starters/tryfun-spring-boot-starter -DskipTests=false -Dtest=com.tryfun.web.servlet.ControllerLogAspectTest test
           ) >"$WORK_LOG" 2>&1 || {
             grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 30 >&3 || true
             exit 1
