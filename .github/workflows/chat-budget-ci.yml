@@ -27,6 +27,11 @@ on:
         type: boolean
         default: false
 
+      verify_candidate_dependency:
+        description: Use the candidate moderation dependency for offline cost verification
+        type: boolean
+        default: false
+
 permissions: {}
 
 env:
@@ -56,12 +61,14 @@ jobs:
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
+          VERIFY_CANDIDATE_DEPENDENCY: ${{ inputs.verify_candidate_dependency }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
         run: |
           set -euo pipefail
           umask 077
           if [[ -n "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ||
-                ! "$CHATBOT_SHA" =~ ^[[:xdigit:]]{40}$ || -z "$SOURCE_TOKEN" ]]; then
+                ! "$CHATBOT_SHA" =~ ^[[:xdigit:]]{40}$ || -z "$SOURCE_TOKEN" ||
+                ( "$VERIFY_CANDIDATE_DEPENDENCY" == true && "$VERIFY_COST_BOUNDARIES" != true ) ]]; then
             echo 'FAIL: execution guard' >&2
             exit 1
           fi
@@ -141,6 +148,9 @@ jobs:
             exit 1
           fi
           fetch_source tryfun-build 7297b6d8cd93a1f53926a7c4b81c66f6126927fa build-110
+          if [[ "$VERIFY_CANDIDATE_DEPENDENCY" == true ]]; then
+            fetch_source tryfun-build c27e91a27bb50ba499b1ba1d59167fd18531f6e7 build-candidate
+          fi
           fetch_source tryfun-build 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6 build-original
           fetch_source tryfun-build 4efed826a3fc01dbfb192255a56c2efaed4a6e3e build-sr1
           fetch_source tryfun-build f5c52380e7fe1211fb2579185d734a0a6e739ba6 build-111
@@ -158,6 +168,7 @@ jobs:
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
+          VERIFY_CANDIDATE_DEPENDENCY: ${{ inputs.verify_candidate_dependency }}
         run: |
           set -euo pipefail
           umask 077
@@ -342,6 +353,10 @@ jobs:
 
           # Reuse the User Play Records bootstrap for shared dependency versions.
           install_dependencies build-110 build-110
+          if [[ "$VERIFY_CANDIDATE_DEPENDENCY" == true ]]; then
+            install_dependencies build-candidate build-candidate \
+              -pl tryfun-starters/tryfun-spring-boot-starter-moderation
+          fi
           install_dependencies original-starters build-original/tryfun-starters \
             -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk -am
           install_dependencies chatbot-sr1 build-sr1/tryfun-starters/tryfun-spring-boot-starter
