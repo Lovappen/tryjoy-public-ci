@@ -79,14 +79,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.verification_run }}
+          APPROVED_BASE_DIGEST: ${{ vars.APP_HOTFIX_BASE_DIGEST }}
         run: |
           set -euo pipefail
           exec 3>&1
           trap 'echo "::error::Candidate test run could not be verified" >&3' ERR
           exec >/dev/null 2>&1
-          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$BASE_DIGEST" == "$APPROVED_BASE_DIGEST" ]]
+          identity=$(printf '%s' "$BASE_DIGEST" | sha256sum | cut -d ' ' -f 1)
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e \
-            --arg title "App verification $CANDIDATE_SHA hotfix" \
+            --arg title "App verification $CANDIDATE_SHA hotfix $identity" \
             '.path == ".github/workflows/tryfun-app-ci.yml" and
              .head_branch == "main" and .event == "workflow_dispatch" and
              .status == "completed" and .conclusion == "success" and .display_title == $title'
