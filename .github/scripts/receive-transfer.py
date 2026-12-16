@@ -529,6 +529,12 @@ def execution_context(mode, run_id):
 
 
 def run(stage, args, config_path):
+    base = BASE
+    app = args[:1] == ["--app-base"]
+    if app:
+        require(len(args) == 9 and matches(DIGEST, args[1]), "DIGEST_FORMAT")
+        base = args[1]
+        args = args[2:]
     require(len(args) == 7)
     mode, repo, run_id, source_sha, capsule_digest, target_digest, transport_digest = args
     require(mode in ("--verify-only", "--forward"))
@@ -536,7 +542,7 @@ def run(stage, args, config_path):
     require(matches(r"[0-9]{1,30}", run_id) and matches(r"[0-9a-f]{40}", source_sha))
     require(all(matches(DIGEST, digest) for digest in (capsule_digest, target_digest, transport_digest)),
             "DIGEST_FORMAT")
-    tag = "test-{}-{}".format(source_sha, run_id)
+    tag = ("hotfix-{}-{}-1" if app else "test-{}-{}").format(source_sha, run_id)
     stage("CONTEXT")
     execution_context(mode, run_id)
     registry = Registry(repo, config_path)
@@ -550,7 +556,7 @@ def run(stage, args, config_path):
     require(set(metadata) == META_KEYS)
     require(type(metadata["version"]) is int and metadata["version"] == 1)
     require(metadata["run_id"] == run_id and metadata["source_sha"] == source_sha)
-    require(metadata["base_digest"] == BASE and metadata["manifest_digest"] == target_digest)
+    require(metadata["base_digest"] == base and metadata["manifest_digest"] == target_digest)
     require(all(matches(DIGEST, metadata[key]) for key in
                 ("seed_digest", "base_layer_digest", "patch_digest")), "DIGEST_FORMAT")
     require(bounded_int(metadata["seed_size"], LAYER_LIMIT), "SIZE_LIMIT")
@@ -564,12 +570,12 @@ def run(stage, args, config_path):
     diff_ids = config_diff_ids(config, target_config, layers)
 
     stage("BASE_MANIFEST_GET")
-    base_manifest = registry.get_manifest(BASE)
+    base_manifest = registry.get_manifest(base)
     stage("BASE_MANIFEST")
-    base_config, base_layers = read_manifest(base_manifest, BASE)
+    base_config, base_layers = read_manifest(base_manifest, base)
     require(metadata["base_layer_digest"] == base_layers[-1]["digest"])
     with tempfile.TemporaryFile() as tar, tempfile.TemporaryFile() as seed_file:
-        base_diff_ids = docker_image_layer(stage, repo, BASE, base_config, base_layers, tar)
+        base_diff_ids = docker_image_layer(stage, repo, base, base_config, base_layers, tar)
         stage("SEED")
         tar.seek(0)
         require(not os.environ.get("GZIP"))
@@ -581,7 +587,11 @@ def run(stage, args, config_path):
                 "DIGEST_MISMATCH")
 
     parents = {}
-    for diff_id, descriptor in zip(base_diff_ids[:-1], base_layers[:-1]):
+    if app:
+        require(diff_ids[:-1] == base_diff_ids and layers[:-1] == base_layers)
+        require(set(parts) == REQUIRED)
+    parent_entries = zip(base_diff_ids, base_layers) if app else zip(base_diff_ids[:-1], base_layers[:-1])
+    for diff_id, descriptor in parent_entries:
         parents.setdefault(diff_id, set()).add((descriptor["digest"], descriptor["size"]))
 
     stage("PARENTS")
