@@ -242,6 +242,21 @@ jobs:
               "ChatbotMessagingEventConsumer": 42,
               "ChatbotMessagingServiceImpl": 43,
           }
+          # Preserve existing diagnostic codes. Assign any new suite or extra
+          # frame a unique code outside the legacy range.
+          used = set()
+          # Inherited Redis cases are reported under ChatSummaryReliabilityTest.
+          # Their declaring class is only needed for frame matching.
+          extra_frames = ["MemoryCostGuardTest", "MemoryCostGuard",
+                          "LTMemoryServiceImpl", "ChatSessionEventConsumer"]
+          for name in dict.fromkeys([*classes, *extra_frames]):
+              code = classes.get(name)
+              if code is None or code in used:
+                  code = max(99, *used) + 1
+                  classes[name] = code
+                  if name in test_classes:
+                      test_classes[name] = code
+              used.add(code)
           names = "|".join(re.escape(name) for name in classes)
           compiler = re.compile(
               rf"^\[ERROR\] [^\r\n]*/({names})\.java:\[([1-9][0-9]{{0,5}}),[0-9]+\]"
@@ -276,6 +291,16 @@ jobs:
               "OutOfMemoryError": 5,
               "TimeoutException": 6,
           }
+          focused_types = {
+              **exception_types,
+              "UnnecessaryStubbingException": 8,
+              "PotentialStubbingProblem": 9,
+              "RedisConnectionFailureException": 10,
+              "BeanCreationException": 11,
+              "AssertionFailedError": 12,
+              "AssertionError": 13,
+              "MockitoException": 14,
+          }
           locations = set()
           detected = {3} if sys.argv[3] == "137" else set()
           with Path(sys.argv[1]).open(encoding="utf-8", errors="replace") as log:
@@ -287,6 +312,17 @@ jobs:
                   if compat and line.startswith("[ERROR]"):
                       detected.update(code for code, pattern in reasons.items() if pattern.search(line))
           reports = Path(sys.argv[2])
+          critical = {}
+          if cost:
+              manifest = Path("chatbot/ci/cost-critical-tests.txt")
+              try:
+                  with manifest.open(encoding="utf-8", errors="replace") as stream:
+                      for index, entry in enumerate(stream, start=1):
+                          if index > 4096:
+                              break
+                          critical[entry.strip()] = index
+              except OSError:
+                  pass
           passed_suites = passed_cases = 0
           for name, code in test_classes.items():
               files = list(reports.glob(f"TEST-*.{name}.xml"))
@@ -311,6 +347,22 @@ jobs:
                       continue
                   failure_nodes = suite.findall("./testcase/failure")
                   error_nodes = suite.findall("./testcase/error")
+                  # Lifecycle and inherited test failures may have no matching stack frame.
+                  # Only report a suite code, a manifest position and an exception category.
+                  if cost:
+                      remaining = 5
+                      for case in suite.findall("testcase"):
+                          issues = case.findall("failure") + case.findall("error")
+                          if not issues:
+                              continue
+                          key = name + "#" + case.get("name", "").removesuffix("()")
+                          if name not in cost and key not in critical:
+                              continue
+                          category = (issues[0].get("type") or "").rsplit(".", 1)[-1]
+                          print(f"COST_CASE {code} {critical.get(key, 0)} {focused_types.get(category, 7)}")
+                          remaining -= 1
+                          if remaining == 0:
+                              break
                   for issue in (*failure_nodes, *error_nodes):
                       for match in frame.finditer(issue.text or ""):
                           locations.add((classes[match[1]], int(match[2])))
