@@ -72,7 +72,8 @@ jobs:
             exit 1
           fi
           if [[ "$VERIFY_COST_BOUNDARIES" == true &&
-                ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ) ]]; then
+                ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ||
+                  "$PREPARE_RELAY" == true || "${CHATBOT_SHA,,}" == "$COMPAT_CHATBOT_SHA" ) ]]; then
             echo 'FAIL: cost boundary mode requires offline tests' >&2
             exit 1
           fi
@@ -475,10 +476,35 @@ jobs:
             fi
             echo 'PASS: broker compatibility readiness'
           fi
+          fork_args=()
+          if [[ "$VERIFY_COST_BOUNDARIES" == true ]]; then
+            fork_java="$work/cost-fork/bin/java"
+            mkdir -p -- "${fork_java%/*}"
+            cat >"$fork_java" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          java="${JAVA_HOME:?}/bin/java"
+          uid=$(/usr/bin/id -u)
+          gid=$(/usr/bin/id -g)
+          [[ "$uid" != 0 && "$gid" != 0 && -x "$java" ]]
+          mapfile -d '' -t fork_env < <(/usr/bin/env -0)
+          exec /usr/bin/sudo -n /usr/bin/unshare -n -- /usr/bin/env -i /bin/bash -ec '
+            /usr/sbin/ip link set dev lo up
+            uid="$1"
+            gid="$2"
+            shift 2
+            exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs \
+              -- /usr/bin/env -i -- "$@"
+          ' bash "$uid" "$gid" "${fork_env[@]}" "$java" "$@"
+          SH
+            chmod 0700 "$fork_java"
+            rm -rf -- chatbot/tryfun-chatbot-server/target/surefire-reports
+            fork_args=("-Djvm=$fork_java" -DforkCount=1 -Dcost.boundary.ci=true)
+          fi
           compat_test_count=${#compat_tests[@]}
           test_selector=$(IFS=,; echo "${tests[*]}")
           run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
-            "${shared_versions[@]}" "${broker_args[@]}" -Dmaven.test.skip=false -DskipTests=false \
+            "${shared_versions[@]}" "${broker_args[@]}" "${fork_args[@]}" -Dmaven.test.skip=false -DskipTests=false \
             "-Dtest=$test_selector" -Dsurefire.failIfNoSpecifiedTests=false \
             -Dmaven.test.redirectTestOutputToFile=true test
 
@@ -493,8 +519,17 @@ jobs:
           compat_test_count = int(sys.argv[1])
           cost = {name: code for code, name in enumerate(sys.argv[2].split(), start=35)}
           tests = sys.argv[3:]
+          required = set()
+          observed = set()
+          if cost:
+              entries = Path("chatbot/ci/cost-critical-tests.txt").read_text(encoding="utf-8").splitlines()
+              required = set(entries)
+              if (len(required) < 10 or len(required) != len(entries)
+                      or any(not re.fullmatch(r"[A-Za-z_$][\w$]*#[A-Za-z_$][\w$]*", entry, re.ASCII)
+                             for entry in entries)
+                      or "HistoryModerationBudgetTest#costCiForkHasLoopbackOnly" not in required):
+                  sys.exit(1)
           cost_cases = {}
-          skipped_suites = 0
           compat_cases = 0
           total_cases = 0
           for index, test in enumerate(tests):
@@ -514,7 +549,15 @@ jobs:
                       sys.exit(1)
                   compat_cases += executed
               if cost:
-                  skipped_suites += int(skipped != 0)
+                  cases = suite.findall("testcase")
+                  if suite.tag != "testsuite" or skipped != 0 or len(cases) != executed:
+                      sys.exit(1)
+                  for case in cases:
+                      if any(child.tag in ("failure", "error", "skipped", "flakyFailure",
+                                           "flakyError", "rerunFailure", "rerunError") for child in case):
+                          sys.exit(1)
+                      if case.attrib["classname"].rsplit(".", 1)[-1] == test:
+                          observed.add(f"{test}#{case.attrib['name'].removesuffix('()')}")
                   if test in cost:
                       cost_cases[cost[test]] = executed
 
@@ -526,13 +569,17 @@ jobs:
           ]
           if not metrics:
               sys.exit(1)
-          if skipped_suites:
-              print(f"COST_SKIPPED_SUITES {skipped_suites}")
-              sys.exit(1)
+          if cost:
+              matched = len(required & observed)
+              if matched != len(required):
+                  print(f"FAIL: cost critical cases matched={matched} required={len(required)}")
+                  sys.exit(1)
+              print(f"PASS: cost critical cases={matched}")
           for code, cases in sorted(cost_cases.items()):
               print(f"COST_SUITE {code} 0 {cases}")
-          for metric in metrics:
-              print(metric.decode("ascii"))
+          if not cost:
+              for metric in metrics:
+                  print(metric.decode("ascii"))
           print(f"PASS: focused suites={len(tests)} cases={total_cases}")
           if compat_test_count:
               print(f"PASS: compatibility suites={compat_test_count} cases={compat_cases}")
