@@ -92,15 +92,25 @@ def same_bytes(left, right):
             return True
 
 
-def verify_jar(layer_path):
-    jar, = Path("image-context").glob("tryfun-chatbot-server-*.jar")
+def verify_jar(layer_path, app_jar):
+    if app_jar:
+        jar = Path(app_jar)
+        service = "tryfun-app"
+    else:
+        jar, = Path("image-context").glob("tryfun-chatbot-server-*.jar")
+        service = "tryfun-chatbot-server"
     require(jar.is_file() and not jar.is_symlink())
-    directory = PurePosixPath("home/webapps/tryfun-chatbot-server")
+    directory = PurePosixPath("home/webapps") / service
     with tarfile.open(layer_path, "r:") as layer:
         entry, = (entry for entry in layer
                   if (path := PurePosixPath(entry.name)).parent == directory
-                  and re.fullmatch(r"tryfun-chatbot-server-.+\.jar", path.name))
-        require(entry.isfile() and PurePosixPath(entry.name).name == jar.name)
+                  and re.fullmatch(re.escape(service) + r"-.+\.jar", path.name))
+        if app_jar:
+            require(all(item.isfile() and item.name == entry.name or
+                        item.isdir() and PurePosixPath(item.name) in directory.parents
+                        or item.isdir() and PurePosixPath(item.name) == directory
+                        for item in layer.getmembers()))
+        require(entry.isfile() and (app_jar or PurePosixPath(entry.name).name == jar.name))
         with layer.extractfile(entry) as extracted, jar.open("rb") as packaged:
             require(same_bytes(extracted, packaged))
 
@@ -122,6 +132,12 @@ def json_bytes(obj):
 def prepare(args):
     stage = "INPUT"
     try:
+        app_jar = None
+        base_digest = BASE_DIGEST
+        if args[:1] == ["--app-base"]:
+            _, base_digest, app_jar = args[:3]
+            require(re.fullmatch(r"sha256:[0-9a-f]{64}", base_digest))
+            args = args[3:]
         baseline_path, candidate_path, base_manifest_path, run_id, source_sha, output_path = args
         require(re.fullmatch(r"[1-9][0-9]*", run_id) and len(run_id) <= 32)
         require(re.fullmatch(r"[0-9a-f]{40}", source_sha))
@@ -129,7 +145,7 @@ def prepare(args):
         require(not output.exists() and not output.is_symlink())
         with Path(base_manifest_path).open("rb") as stream:
             base_bytes = stream.read(LIMIT + 1)
-        require(len(base_bytes) <= LIMIT and digest_bytes(base_bytes) == BASE_DIGEST)
+        require(len(base_bytes) <= LIMIT and digest_bytes(base_bytes) == base_digest)
         base = json.loads(base_bytes)
         require(base["schemaVersion"] == 2 and base["mediaType"] == MANIFEST_TYPE)
         check_descriptor(base["config"], CONFIG_TYPE)
@@ -145,12 +161,14 @@ def prepare(args):
             restored = work / "restored.gz"
             stage = "BASE_IMAGE"
             with tarfile.open(baseline_path, "r:*") as archive:
-                config, layers, diff_ids = open_image(archive)
+                config, layers, base_diff_ids = open_image(archive)
                 require(digest_bytes(config) == base["config"]["digest"] and len(config) == base["config"]["size"])
                 require(len(layers) == len(base["layers"]))
-                for index, (name, diff_id) in enumerate(zip(layers, diff_ids)):
+                for index, (name, diff_id) in enumerate(zip(layers, base_diff_ids)):
                     verified_layer(archive, name, diff_id, raw if index == len(layers) - 1 else None)
-            parents = dict(zip(diff_ids[:-1], base["layers"][:-1]))
+            parents = dict(zip(base_diff_ids[:-1], base["layers"][:-1]))
+            if app_jar:
+                parents = dict(zip(base_diff_ids, base["layers"]))
             stage = "SEED"
             compress(raw, seed)
             raw.unlink()
@@ -162,6 +180,8 @@ def prepare(args):
             extra_size = 0
             with tarfile.open(candidate_path, "r:*") as archive:
                 config, layers, diff_ids = open_image(archive)
+                if app_jar:
+                    require(diff_ids[:-1] == base_diff_ids)
                 for index, (name, diff_id) in enumerate(zip(layers, diff_ids)):
                     last = index == len(layers) - 1
                     existing = None if last else parents.get(diff_id)
@@ -171,7 +191,7 @@ def prepare(args):
                         continue
                     stage = "TARGET_JAR" if last else "EXTRA_LAYER"
                     if last:
-                        verify_jar(raw)
+                        verify_jar(raw, app_jar)
                     blob = target if last else work / f"extra-{index}.gz"
                     compress(raw, blob)
                     raw.unlink()
@@ -203,7 +223,7 @@ def prepare(args):
             })
             manifest_digest = digest_bytes(manifest)
             metadata = json_bytes({
-                "version": 1, "run_id": run_id, "source_sha": source_sha, "base_digest": BASE_DIGEST,
+                "version": 1, "run_id": run_id, "source_sha": source_sha, "base_digest": base_digest,
                 "base_layer_digest": base["layers"][-1]["digest"], "seed_digest": seed_digest,
                 "seed_size": seed_size, "manifest_digest": manifest_digest, "patch_digest": patch_digest,
             })

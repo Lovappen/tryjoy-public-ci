@@ -25,6 +25,10 @@ on:
         description: Push an immutable candidate tag to the configured private registry
         type: boolean
         default: false
+      prepare_relay:
+        description: Prepare the verified App image for private operator relay
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -55,6 +59,9 @@ jobs:
         env:
           PREFLIGHT: ${{ inputs.preflight }}
           PUSH: ${{ inputs.push }}
+          RELAY: ${{ inputs.prepare_relay }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           RUN_DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
@@ -62,6 +69,12 @@ jobs:
           [[ "$BASELINE_SHA" =~ ^[a-f0-9]{40}$ && "$BASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           [[ "$REGISTRY" =~ ^[a-z0-9.-]+$ ]]
           [[ "$IMAGE_REPOSITORY" == "$REGISTRY/"* && "$IMAGE_REPOSITORY" =~ ^[a-z0-9._/-]+$ ]]
+          if [[ "$RELAY" == true ]]; then
+            [[ "$PREFLIGHT" == false && "$PUSH" == false && "$GITHUB_ACTOR" == LincolnTryJoy &&
+               "$TRIGGERING_ACTOR" == LincolnTryJoy && "$GITHUB_RUN_ATTEMPT" == 1 &&
+               "$RUNNER_ENVIRONMENT" == github-hosted && "$REGISTRY" == ccr.ccs.tencentyun.com &&
+               "$IMAGE_REPOSITORY" =~ ^ccr[.]ccs[.]tencentyun[.]com/[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]]
+          fi
           if [[ "$PREFLIGHT" == true ]]; then
             [[ "$PUSH" == false ]]
           else
@@ -234,6 +247,87 @@ jobs:
           done > "$WORK/published-configs"
           jq -e -s '.[0] == .[1]' "$WORK/published-configs"
           echo "PASS: privately published image verified by digest $digest" >&3
+
+      - name: Prepare and verify the private App relay
+        if: ${{ inputs.prepare_relay && !inputs.push && !inputs.preflight }}
+        env:
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -Eeuo pipefail
+          exec 3>&1
+          stage=prepare
+          trap 'echo "::error::Private App relay failed during $stage" >&3' ERR
+          exec >/dev/null 2>&1
+          umask 077
+          scripts="$GITHUB_WORKSPACE/workflow/.github/scripts"
+          mkdir -p "$WORK/bin" "$WORK/relay"
+          cd "$WORK/relay"
+          stage=regctl
+          curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 \
+            https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 \
+            -o "$WORK/bin/regctl"
+          printf '%s  %s\n' 5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4 "$WORK/bin/regctl" |
+            sha256sum --check --status
+          chmod 0500 "$WORK/bin/regctl"
+          export PATH="$WORK/bin:$PATH"
+          export REGCTL_CONFIG="$WORK/relay/regctl.json"
+          printf '{}\n' >"$REGCTL_CONFIG"
+
+          stage=login
+          printf '%s\n' "$REGISTRY_TOKEN" | timeout --kill-after=5s 60s env -u REGISTRY_TOKEN \
+            docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+          unset REGISTRY_TOKEN
+          baseline="$IMAGE_REPOSITORY@$BASE_DIGEST"
+          candidate="app-runtime-hotfix:$CANDIDATE_SHA"
+
+          stage=verified-images
+          timeout --kill-after=5s 60s regctl manifest get "$baseline" --format raw-body >base-manifest.json
+          printf '%s  base-manifest.json\n' "${BASE_DIGEST#sha256:}" | sha256sum --check --status
+          timeout --kill-after=5s 5m docker image save --output baseline.tar "$baseline"
+          timeout --kill-after=5s 5m docker image save --output candidate.tar "$candidate"
+
+          stage=capsule
+          timeout --kill-after=5s 10m python3 "$scripts/prepare-transfer.py" \
+            --app-base "$BASE_DIGEST" "$WORK/context/hotfix.jar" baseline.tar candidate.tar \
+            base-manifest.json "$GITHUB_RUN_ID" "$CANDIDATE_SHA" handoff.zip >receipt
+          mapfile -t lines <receipt
+          [[ "${#lines[@]}" == 2 &&
+             "${lines[0]}" =~ ^TRANSFER_READY\ capsule_bytes=[0-9]+\ layer_bytes=[0-9]+\ patch_bytes=[0-9]+$ &&
+             "${lines[1]}" =~ ^TARGET_DIGEST=(sha256:[0-9a-f]{64})$ ]]
+          target_digest="${BASH_REMATCH[1]}"
+          checksum=$(sha256sum <handoff.zip)
+          capsule_digest="sha256:${checksum%% *}"
+
+          stage=capsule-transport
+          manifest_type=application/vnd.docker.distribution.manifest.v2+json
+          python3 "$scripts/wrap-transfer.py" "$manifest_type"
+          for blob in relay-config.json relay-layer.tar.gz; do
+            checksum=$(sha256sum <"$blob")
+            digest="sha256:${checksum%% *}"
+            uploaded=$(timeout --kill-after=5s 60s regctl blob put "$IMAGE_REPOSITORY" --digest "$digest" <"$blob")
+            [[ "$uploaded" == "$digest" ]]
+          done
+          checksum=$(sha256sum <relay-manifest.json)
+          transport_digest="sha256:${checksum%% *}"
+          transport_ref="$IMAGE_REPOSITORY@$transport_digest"
+          uploaded=$(timeout --kill-after=5s 60s regctl manifest put "$transport_ref" --by-digest \
+            --content-type "$manifest_type" <relay-manifest.json)
+          [[ "$uploaded" == "$transport_digest" ]]
+          timeout --kill-after=5s 60s regctl manifest get "$transport_ref" --format raw-body >readback.json
+          cmp -s -- relay-manifest.json readback.json
+
+          stage=capsule-verification
+          if ! timeout --kill-after=5s 10m python3 "$scripts/receive-transfer.py" --app-base "$BASE_DIGEST" \
+            --verify-only "$IMAGE_REPOSITORY" "$GITHUB_RUN_ID" "$CANDIDATE_SHA" \
+            "$capsule_digest" "$target_digest" "$transport_digest" >verify; then
+            if grep -Ex 'TRANSFER_FAILED stage=[A-Z_]{1,48} reason=[A-Z0-9_]{1,32}' verify >&3; then
+              :
+            fi
+            exit 1
+          fi
+          [[ "$(cat verify)" == "TRANSFER_OK mode=verify-only run_id=$GITHUB_RUN_ID source_sha=$CANDIDATE_SHA target_digest=$target_digest" ]]
+          printf '%s\n' "${lines[@]}" "CAPSULE_DIGEST=$capsule_digest" "TRANSPORT_DIGEST=$transport_digest" >&3
 
       - name: Clean private workspace
         if: always()
