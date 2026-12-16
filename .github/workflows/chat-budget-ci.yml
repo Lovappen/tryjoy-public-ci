@@ -241,11 +241,19 @@ jobs:
               "ChatContextQuarantineManager": 41,
               "ChatbotMessagingEventConsumer": 42,
               "ChatbotMessagingServiceImpl": 43,
-              "MemoryCostGuardTest": 44,
-              "MemoryCostGuard": 45,
-              "LTMemoryServiceImpl": 46,
-              "ChatSessionEventConsumer": 47,
           }
+          # Preserve existing diagnostic codes. Assign any new suite or extra
+          # frame a unique code outside the legacy range.
+          used = set()
+          for name in (list(classes) + ["MemoryCostGuardTest", "MemoryCostGuard",
+                                         "LTMemoryServiceImpl", "ChatSessionEventConsumer"]):
+              code = classes.get(name)
+              if code is None or code in used:
+                  code = max(99, *used) + 1
+                  classes[name] = code
+                  if name in test_classes:
+                      test_classes[name] = code
+              used.add(code)
           names = "|".join(re.escape(name) for name in classes)
           compiler = re.compile(
               rf"^\[ERROR\] [^\r\n]*/({names})\.java:\[([1-9][0-9]{{0,5}}),[0-9]+\]"
@@ -279,6 +287,9 @@ jobs:
               "SQLException": 4,
               "OutOfMemoryError": 5,
               "TimeoutException": 6,
+          }
+          focused_types = {
+              **exception_types,
               "UnnecessaryStubbingException": 8,
               "PotentialStubbingProblem": 9,
               "RedisConnectionFailureException": 10,
@@ -301,9 +312,14 @@ jobs:
           critical = {}
           if cost:
               manifest = Path("chatbot/ci/cost-critical-tests.txt")
-              if manifest.is_file():
-                  critical = {entry: index for index, entry in enumerate(
-                      manifest.read_text(encoding="utf-8").splitlines()[:4096], start=1)}
+              try:
+                  with manifest.open(encoding="utf-8", errors="replace") as stream:
+                      for index, entry in enumerate(stream, start=1):
+                          if index > 4096:
+                              break
+                          critical[entry.strip()] = index
+              except OSError:
+                  pass
           passed_suites = passed_cases = 0
           for name, code in test_classes.items():
               files = list(reports.glob(f"TEST-*.{name}.xml"))
@@ -330,7 +346,7 @@ jobs:
                   error_nodes = suite.findall("./testcase/error")
                   # Lifecycle and inherited test failures may have no matching stack frame.
                   # Only report a suite code, a manifest position and an exception category.
-                  if cost:
+                  if name in cost:
                       remaining = 5
                       for case in suite.findall("testcase"):
                           issues = case.findall("failure") + case.findall("error")
@@ -338,7 +354,7 @@ jobs:
                               continue
                           key = name + "#" + case.get("name", "").removesuffix("()")
                           category = (issues[0].get("type") or "").rsplit(".", 1)[-1]
-                          print(f"COST_CASE {code} {critical.get(key, 0)} {exception_types.get(category, 7)}")
+                          print(f"COST_CASE {code} {critical.get(key, 0)} {focused_types.get(category, 7)}")
                           remaining -= 1
                           if remaining == 0:
                               break
