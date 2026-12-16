@@ -189,8 +189,18 @@ jobs:
           ' "$WORK/configs"
           echo 'PASS: verified jar, dependency hashes, and runtime image configuration' >&3
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Prepare private image copy tool
         if: ${{ inputs.push && !inputs.preflight }}
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            if ! (timeout 90s sudo apt-get update &&
+                  timeout 2m sudo apt-get install -y --no-install-recommends skopeo) >/dev/null 2>&1; then
+              echo '::error::Private image copy tool setup failed'
+              exit 1
+            fi
+          fi
+          echo 'PASS: private image copy tool available'
 
       - name: Push private candidate under a new tag
         if: ${{ inputs.push && !inputs.preflight }}
@@ -214,30 +224,36 @@ jobs:
           grep -Eqi 'not found|manifest unknown' "$WORK/tag-inspect"
           echo 'PASS: private candidate tag is unused' >&3
 
+          stage=verified-image-export
+          local_image="app-runtime-hotfix:$CANDIDATE_SHA"
+          export TMPDIR="$WORK"
+          timeout 2m docker save --output "$WORK/reviewed-image.tar" "$local_image"
+          echo 'PASS: locally verified image exported' >&3
+
           stage=upload
-          echo 'STATUS: private Buildx upload started' >&3
-          timeout 30m docker buildx build --progress=plain --pull=false --network none --provenance=false --sbom=false \
-            --tag "$image" --metadata-file "$WORK/buildx-metadata.json" \
-            --output type=image,push=true,oci-mediatypes=false "$WORK/context" 2>&1 |
+          echo 'STATUS: private image copy started' >&3
+          timeout 28m skopeo copy --retry-times 0 --format v2s2 \
+            --authfile "$DOCKER_CONFIG/config.json" --digestfile "$WORK/published-digest" \
+            "docker-archive:$WORK/reviewed-image.tar:$local_image" "docker://$image" 2>&1 |
             awk '
-              /pushing layers/ && !layers++ { print "STATUS: uploading image layers"; fflush() }
-              /pushing manifest/ && !manifest++ { print "STATUS: uploading image manifest"; fflush() }
+              /^Copying blob / && !layers++ { print "STATUS: copying image layers"; fflush() }
+              /^Writing manifest/ && !manifest++ { print "STATUS: writing image manifest"; fflush() }
             ' >&3
-          echo 'PASS: private Buildx upload completed' >&3
+          echo 'PASS: private image copy completed' >&3
 
           stage=digest-readback
-          digest=$(jq -er '."containerimage.digest"' "$WORK/buildx-metadata.json")
+          digest=$(cat "$WORK/published-digest")
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           observed=$(timeout 60s docker buildx imagetools inspect "$image" |
             awk '$1 == "Digest:" && !found {print $2; found=1}')
           [[ "$observed" == "$digest" ]]
-          echo 'PASS: private registry digest matched exporter' >&3
+          echo 'PASS: private registry digest matched image copy' >&3
 
           stage=published-image-verification
           published="$IMAGE_REPOSITORY@$digest"
           timeout 3m docker pull "$published"
-          for check_image in "app-runtime-hotfix:$CANDIDATE_SHA" "$published"; do
-            docker image inspect "$check_image" | jq -S '.[0] | {Architecture, Os, Variant, RootFS, Config}'
+          for check_image in "$local_image" "$published"; do
+            docker image inspect "$check_image" | jq -S '.[0] | {Id, Architecture, Os, Variant, RootFS, Config}'
           done > "$WORK/published-configs"
           jq -e -s '.[0] == .[1]' "$WORK/published-configs"
           echo "PASS: privately published image verified by digest $digest" >&3
