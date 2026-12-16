@@ -241,6 +241,10 @@ jobs:
               "ChatContextQuarantineManager": 41,
               "ChatbotMessagingEventConsumer": 42,
               "ChatbotMessagingServiceImpl": 43,
+              "MemoryCostGuardTest": 44,
+              "MemoryCostGuard": 45,
+              "LTMemoryServiceImpl": 46,
+              "ChatSessionEventConsumer": 47,
           }
           names = "|".join(re.escape(name) for name in classes)
           compiler = re.compile(
@@ -275,6 +279,13 @@ jobs:
               "SQLException": 4,
               "OutOfMemoryError": 5,
               "TimeoutException": 6,
+              "UnnecessaryStubbingException": 8,
+              "PotentialStubbingProblem": 9,
+              "RedisConnectionFailureException": 10,
+              "BeanCreationException": 11,
+              "AssertionFailedError": 12,
+              "AssertionError": 13,
+              "MockitoException": 14,
           }
           locations = set()
           detected = {3} if sys.argv[3] == "137" else set()
@@ -287,6 +298,12 @@ jobs:
                   if compat and line.startswith("[ERROR]"):
                       detected.update(code for code, pattern in reasons.items() if pattern.search(line))
           reports = Path(sys.argv[2])
+          critical = {}
+          if cost:
+              manifest = Path("chatbot/ci/cost-critical-tests.txt")
+              if manifest.is_file():
+                  critical = {entry: index for index, entry in enumerate(
+                      manifest.read_text(encoding="utf-8").splitlines()[:4096], start=1)}
           passed_suites = passed_cases = 0
           for name, code in test_classes.items():
               files = list(reports.glob(f"TEST-*.{name}.xml"))
@@ -311,6 +328,20 @@ jobs:
                       continue
                   failure_nodes = suite.findall("./testcase/failure")
                   error_nodes = suite.findall("./testcase/error")
+                  # Lifecycle and inherited test failures may have no matching stack frame.
+                  # Only report a suite code, a manifest position and an exception category.
+                  if cost:
+                      remaining = 5
+                      for case in suite.findall("testcase"):
+                          issues = case.findall("failure") + case.findall("error")
+                          if not issues:
+                              continue
+                          key = name + "#" + case.get("name", "").removesuffix("()")
+                          category = (issues[0].get("type") or "").rsplit(".", 1)[-1]
+                          print(f"COST_CASE {code} {critical.get(key, 0)} {exception_types.get(category, 7)}")
+                          remaining -= 1
+                          if remaining == 0:
+                              break
                   for issue in (*failure_nodes, *error_nodes):
                       for match in frame.finditer(issue.text or ""):
                           locations.add((classes[match[1]], int(match[2])))
