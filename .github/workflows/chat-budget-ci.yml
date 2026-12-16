@@ -57,6 +57,17 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Provision Redis for isolated cost tests
+        if: inputs.verify_cost_boundaries
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/bin/redis-server ]]; then
+            sudo systemctl mask --runtime redis-server.service
+            sudo apt-get -qq update >/dev/null
+            sudo apt-get -qq install -y --no-install-recommends redis-server >/dev/null
+          fi
+          test -x /usr/bin/redis-server
+
       - name: Fetch pinned sources
         env:
           RUN_DEBUG: ${{ runner.debug }}
