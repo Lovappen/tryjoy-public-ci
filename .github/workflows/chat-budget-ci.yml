@@ -657,7 +657,10 @@ jobs:
               if dependency.filename != f"BOOT-INF/lib/{expected_name}":
                   raise ValueError("unexpected moderation dependency")
               with archive.open(dependency) as source:
-                  actual = hashlib.file_digest(source, "sha256").hexdigest()
+                  digest = hashlib.sha256()
+                  for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                      digest.update(chunk)
+                  actual = digest.hexdigest()
           expected = Path("moderation-sha256").read_text(encoding="ascii").split()[0]
           if actual != expected:
               raise ValueError("moderation dependency digest mismatch")
