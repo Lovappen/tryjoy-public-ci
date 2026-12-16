@@ -1,4 +1,5 @@
 name: Chat TEST Auth Gate
+run-name: ${{ inputs.phase == 'fast-first' && 'Chat TEST fast-first' || inputs.phase == 'fast-rest' && 'Chat TEST fast-rest' || inputs.phase == 'fast-recover' && 'Chat TEST fast-recover' || '' }}
 
 on:
   workflow_dispatch:
@@ -13,6 +14,9 @@ on:
           - full
           - recover
           - reprobe
+          - fast-first
+          - fast-rest
+          - fast-recover
         default: auth
       ticket:
         description: Random binding ID (32 lowercase hex digits, required for non-auth phases)
@@ -22,6 +26,8 @@ permissions: {}
 
 jobs:
   gate:
+    permissions:
+      actions: read
     if: >-
       github.repository == 'Lovappen/tryjoy-public-ci' &&
       github.ref == 'refs/heads/main' &&
@@ -29,7 +35,8 @@ jobs:
       github.event.repository.fork == false &&
       (inputs.phase == 'auth' ||
         ((inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest' ||
-          inputs.phase == 'full' || inputs.phase == 'recover' || inputs.phase == 'reprobe') &&
+          inputs.phase == 'full' || inputs.phase == 'recover' || inputs.phase == 'reprobe' ||
+          inputs.phase == 'fast-first' || inputs.phase == 'fast-rest' || inputs.phase == 'fast-recover') &&
           github.actor == 'LincolnTryJoy' &&
           github.triggering_actor == 'LincolnTryJoy' &&
           github.run_attempt == '1'))
@@ -43,6 +50,8 @@ jobs:
       PHASE: ${{ inputs.phase }}
       REPROBE_CHATBOT_SHA: b55ceca381858e866fb8f6dd2cab636166199998
       REPROBE_CHATBOT_TREE: 74b75c339bd2822260fcf871b5417cf9eac589dd
+      FAST_CHATBOT_SHA: 'f1b04bb7391fbac0570b3f53daf7a927ebe7a231'
+      FAST_CHATBOT_TREE: 'c63b842d84781d62c35ae7735c1f0b5d31484f38'
     defaults:
       run:
         shell: bash
@@ -71,6 +80,17 @@ jobs:
                 exit 1
               fi
               ;;
+            fast-first|fast-rest|fast-recover)
+              if [[ ! "$FAST_CHATBOT_SHA" =~ ^[0-9a-f]{40}$ ||
+                    ! "$FAST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+                echo FAST_PIN_MISSING_OR_INVALID
+                exit 1
+              fi
+              if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+                echo FAST_RUN_ATTEMPT_REJECTED
+                exit 1
+              fi
+              ;;
             *) echo PHASE_REJECTED; exit 1 ;;
           esac
           if ! ticket=$(/usr/bin/python3 - 2>/dev/null <<'PY'
@@ -90,6 +110,89 @@ jobs:
             exit 1
           fi
           printf 'ticket=%s\n' "$ticket" >> "$GITHUB_OUTPUT"
+
+      - name: Verify reserved fast runs
+        id: fast_runs
+        if: ${{ inputs.phase == 'fast-first' || inputs.phase == 'fast-rest' || inputs.phase == 'fast-recover' }}
+        env:
+          FAST_ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          if ! /usr/bin/python3 - 2>/dev/null <<'PY'
+          import json
+          import os
+          import re
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          root = "https://api.github.com/repos/Lovappen/tryjoy-public-ci/actions"
+          workflow_id = 451640698
+          phases = {80: "fast-first", 81: "fast-rest", 82: "fast-recover"}
+          actor = "LincolnTryJoy"
+
+          def require(condition):
+              if not condition:
+                  raise SystemExit(1)
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          token = os.environ.pop("FAST_ACTIONS_TOKEN")
+          require(bool(token))
+          opener = build_opener(NoRedirect())
+
+          def get(path):
+              request = Request(root + path, headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + token,
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with opener.open(request, timeout=10) as response:
+                  return json.load(response)
+
+          number = int(os.environ["GITHUB_RUN_NUMBER"])
+          current_id = int(os.environ["GITHUB_RUN_ID"])
+          head = os.environ["GITHUB_SHA"]
+          require(phases.get(number) == os.environ["PHASE"] and current_id > 0
+                  and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+                  and re.fullmatch(r"[0-9a-f]{40}", head) is not None)
+
+          runs = get(f"/workflows/{workflow_id}/runs?per_page=30")["workflow_runs"]
+          verified = {}
+          for expected in range(80, number + 1):
+              matching = [run for run in runs if run["run_number"] == expected]
+              require(len(matching) == 1)
+              run = matching[0]
+              run_id = run["id"]
+              require(type(run_id) is int and run_id > 0 and run["workflow_id"] == workflow_id
+                      and run["run_attempt"] == 1 and run["head_sha"] == head
+                      and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
+                      and run["repository"]["full_name"] == "Lovappen/tryjoy-public-ci"
+                      and run["actor"]["login"] == actor and run["triggering_actor"]["login"] == actor
+                      and run["display_title"] == f"Chat TEST {phases[expected]}")
+              if expected == number:
+                  require(run_id == current_id and run["status"] == "in_progress"
+                          and run["conclusion"] is None)
+              else:
+                  require(run_id < current_id and run["status"] == "completed"
+                          and run["conclusion"] == "success")
+                  jobs = get(f"/runs/{run_id}/attempts/1/jobs")["jobs"]
+                  require(len(jobs) == 1 and jobs[0]["name"] == "gate"
+                          and jobs[0]["conclusion"] == "success"
+                          and any(step["name"] == "Run TEST gate" and step["conclusion"] == "success"
+                                  for step in jobs[0]["steps"]))
+              require(not verified or run_id > verified[expected - 1])
+              verified[expected] = run_id
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              if number >= 81:
+                  print(f"first_id={verified[80]}", file=output)
+              if number == 82:
+                  print(f"rest_id={verified[81]}", file=output)
+          PY
+          then
+            echo FAST_RUN_CHAIN_REJECTED
+            exit 1
+          fi
 
       - name: Prepare system Python dependency
         run: |
@@ -116,6 +219,10 @@ jobs:
               chatbot_tree=a3eb301993cc29db0872fa95e758191955d45007
               ;;
             reprobe) chatbot_sha="$REPROBE_CHATBOT_SHA" ;;
+            fast-first|fast-rest|fast-recover)
+              chatbot_sha="$FAST_CHATBOT_SHA"
+              chatbot_tree="$FAST_CHATBOT_TREE"
+              ;;
           esac
           parent_sha=e2b0a9e21c5e5645dd912fe44cdedb7ab4642dbb
           work="$RUNNER_TEMP/chat-test-gate"
@@ -145,7 +252,7 @@ jobs:
           fetch_commit tryfun-chatbot "$chatbot_sha" chatbot.git >/dev/null 2>&1 ||
             fail CHATBOT_FETCH_FAILED
           case "$PHASE" in
-            smoke-first|smoke-rest|full|recover)
+            smoke-first|smoke-rest|full|recover|fast-first|fast-rest|fast-recover)
               actual_tree=$(git --git-dir=chatbot.git rev-parse --verify 'FETCH_HEAD^{tree}' 2>/dev/null) ||
                 fail CHATBOT_TREE_MISMATCH
               [[ "$actual_tree" == "$chatbot_tree" ]] || fail CHATBOT_TREE_MISMATCH
@@ -165,10 +272,18 @@ jobs:
             (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/smoke.py" >smoke.py) 2>/dev/null ||
               fail SMOKE_FILE_FAILED
           fi
-          if [[ "$PHASE" == full || "$PHASE" == recover || "$PHASE" == reprobe ]]; then
-            (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/long.py" >long.py) 2>/dev/null ||
-              fail LONG_FILE_FAILED
-          fi
+          case "$PHASE" in
+            full|recover|reprobe|fast-first|fast-rest|fast-recover)
+              (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/long.py" >long.py) 2>/dev/null ||
+                fail LONG_FILE_FAILED
+              ;;
+          esac
+          case "$PHASE" in
+            fast-first|fast-rest|fast-recover)
+              (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/fast.py" >fast.py) 2>/dev/null ||
+                fail FAST_FILE_FAILED
+              ;;
+          esac
           (git --git-dir=parent.git show "$parent_sha:tools/test-api/request_headers.py" \
             >parent/tools/test-api/request_headers.py) 2>/dev/null || fail PARENT_FILE_FAILED
           rm -rf -- chatbot.git parent.git 2>/dev/null || fail SOURCE_CLEANUP_FAILED
@@ -178,6 +293,9 @@ jobs:
           TRYFUN_CHAT_TEST_TOKEN: ${{ secrets.TRYFUN_CHAT_TEST_TOKEN }}
           CHAT_SMOKE_APPROVAL: ${{ (inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest') && secrets.CHAT_SMOKE_APPROVAL || '' }}
           CHAT_LONG_APPROVAL: ${{ (inputs.phase == 'full' || inputs.phase == 'recover' || inputs.phase == 'reprobe') && secrets.CHAT_LONG_APPROVAL || '' }}
+          CHAT_FAST_APPROVAL: ${{ (inputs.phase == 'fast-first' || inputs.phase == 'fast-rest' || inputs.phase == 'fast-recover') && secrets.CHAT_FAST_APPROVAL || '' }}
+          FAST_FIRST_ID: ${{ steps.fast_runs.outputs.first_id }}
+          FAST_REST_ID: ${{ steps.fast_runs.outputs.rest_id }}
           GATE_TICKET: ${{ steps.policy.outputs.ticket }}
           GATE_RUNNER_KIND: ${{ runner.environment }}
         run: |
@@ -193,6 +311,11 @@ jobs:
           fi
           export TRYFUN_PARENT_DIR="$PWD/parent"
           export TMPDIR="$PWD"
+          case "$PHASE" in
+            fast-recover) ;;
+            fast-rest) unset FAST_REST_ID ;;
+            *) unset FAST_FIRST_ID FAST_REST_ID ;;
+          esac
 
           case "$PHASE" in
             auth)
@@ -218,6 +341,15 @@ jobs:
                 limit=340m
               fi
               ;;
+            fast-first|fast-rest|fast-recover)
+              if [[ -z "$CHAT_FAST_APPROVAL" ]]; then
+                echo FAST_APPROVAL_MISSING
+                exit 1
+              fi
+              unset CHAT_SMOKE_APPROVAL CHAT_LONG_APPROVAL
+              script=fast.py
+              limit=23m
+              ;;
             *) echo PHASE_REJECTED; exit 1 ;;
           esac
 
@@ -231,12 +363,15 @@ jobs:
             *) echo AUTH_FAILED ;;
           esac
           if ! result=$(/usr/bin/python3 - 2>/dev/null <<'PY'
+          import os
           import re
           import sys
 
           with open("gate.stdout", "rb") as output:
               result = output.read(17)
-          if re.fullmatch(rb"GATE_RESULT [0-9]{1,3}\n?", result) is None:
+          fast = os.environ["PHASE"] in ("fast-first", "fast-rest", "fast-recover")
+          pattern = rb"FAST_RESULT [0-9]{1,3}\n?" if fast else rb"GATE_RESULT [0-9]{1,3}\n?"
+          if re.fullmatch(pattern, result) is None:
               sys.exit(1)
           print(result.decode("ascii").rstrip("\n"))
           PY
@@ -247,11 +382,22 @@ jobs:
           printf '%s\n' "$result"
 
           [[ "$status" == 0 ]] || exit 1
-          if [[ "$result" != 'GATE_RESULT 0' ]]; then
-            echo AUTH_SUCCESS_CODE_MISMATCH
-            exit 1
-          fi
-          echo GATE_PASSED
+          case "$PHASE" in
+            fast-first|fast-rest|fast-recover)
+              if [[ "$result" != 'FAST_RESULT 0' ]]; then
+                echo AUTH_SUCCESS_CODE_MISMATCH
+                exit 1
+              fi
+              echo FAST_SCREEN_PASSED
+              ;;
+            *)
+              if [[ "$result" != 'GATE_RESULT 0' ]]; then
+                echo AUTH_SUCCESS_CODE_MISMATCH
+                exit 1
+              fi
+              echo GATE_PASSED
+              ;;
+          esac
 
       - name: Clean up private files
         if: ${{ always() }}
