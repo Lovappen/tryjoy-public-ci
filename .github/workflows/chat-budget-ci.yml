@@ -245,8 +245,11 @@ jobs:
           # Preserve existing diagnostic codes. Assign any new suite or extra
           # frame a unique code outside the legacy range.
           used = set()
-          for name in (list(classes) + ["MemoryCostGuardTest", "MemoryCostGuard",
-                                         "LTMemoryServiceImpl", "ChatSessionEventConsumer"]):
+          # Inherited Redis cases are reported under ChatSummaryReliabilityTest.
+          # Their declaring class is only needed for frame matching.
+          extra_frames = ["MemoryCostGuardTest", "MemoryCostGuard",
+                          "LTMemoryServiceImpl", "ChatSessionEventConsumer"]
+          for name in dict.fromkeys([*classes, *extra_frames]):
               code = classes.get(name)
               if code is None or code in used:
                   code = max(99, *used) + 1
