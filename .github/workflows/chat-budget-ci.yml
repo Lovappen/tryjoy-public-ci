@@ -346,13 +346,15 @@ jobs:
                   error_nodes = suite.findall("./testcase/error")
                   # Lifecycle and inherited test failures may have no matching stack frame.
                   # Only report a suite code, a manifest position and an exception category.
-                  if name in cost:
+                  if cost:
                       remaining = 5
                       for case in suite.findall("testcase"):
                           issues = case.findall("failure") + case.findall("error")
                           if not issues:
                               continue
                           key = name + "#" + case.get("name", "").removesuffix("()")
+                          if name not in cost and key not in critical:
+                              continue
                           category = (issues[0].get("type") or "").rsplit(".", 1)[-1]
                           print(f"COST_CASE {code} {critical.get(key, 0)} {focused_types.get(category, 7)}")
                           remaining -= 1
