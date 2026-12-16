@@ -22,6 +22,11 @@ on:
         type: boolean
         default: false
 
+      verify_cost_boundaries:
+        description: Verify offline cost boundaries for a reviewed chatbot commit
+        type: boolean
+        default: false
+
 permissions: {}
 
 env:
@@ -50,6 +55,7 @@ jobs:
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
+          VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
         run: |
           set -euo pipefail
@@ -63,6 +69,12 @@ jobs:
                 ( "$PREPARE_RELAY" == true &&
                   ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ) ) ]]; then
             echo 'FAIL: TEST image modes are mutually exclusive' >&2
+            exit 1
+          fi
+          if [[ "$VERIFY_COST_BOUNDARIES" == true &&
+                ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ||
+                  "$PREPARE_RELAY" == true || "${CHATBOT_SHA,,}" == "$COMPAT_CHATBOT_SHA" ) ]]; then
+            echo 'FAIL: cost boundary mode requires offline tests' >&2
             exit 1
           fi
           if [[ "$PREPARE_RELAY" == true &&
@@ -145,6 +157,7 @@ jobs:
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
+          VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
         run: |
           set -euo pipefail
           umask 077
@@ -167,14 +180,15 @@ jobs:
           report_focused_failure_lines() {
             local maven_status="$1"
             python3 - "$work/maven.log" "$work/chatbot/tryfun-chatbot-server/target/surefire-reports" \
-              "$maven_status" "${compat_tests[@]}" 2>/dev/null <<'PY'
+              "$maven_status" "${cost_tests[*]}" "${compat_tests[@]}" 2>/dev/null <<'PY'
           import re
           import sys
           import xml.etree.ElementTree as ET
           from collections import Counter
           from pathlib import Path
 
-          compat = {name: code for code, name in enumerate(sys.argv[4:], start=8)}
+          cost = {name: code for code, name in enumerate(sys.argv[4].split(), start=35)}
+          compat = {name: code for code, name in enumerate(sys.argv[5:], start=8)}
           test_classes = {
               "ChatContextAssemblerTest": 1,
               "ChatContextBudgetAblationTest": 2,
@@ -186,12 +200,16 @@ jobs:
               "ExtractChatSummaryWorkerReliabilityTest": 33,
               "EpisodicEvidenceCodecTest": 34,
               **compat,
+              **cost,
           }
           classes = {
               **test_classes,
               "ChatContextAssembler": 5,
               "MemoryEvidenceRanker": 6,
               "ChatbotConfig": 7,
+              "ChatContextQuarantineManager": 41,
+              "ChatbotMessagingEventConsumer": 42,
+              "ChatbotMessagingServiceImpl": 43,
           }
           names = "|".join(re.escape(name) for name in classes)
           compiler = re.compile(
@@ -354,12 +372,14 @@ jobs:
             ChatContextBudgetAblationTest
             ChatContextAssemblerQuarantineTest
           )
-          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]] ||
+          if [[ "$VERIFY_COST_BOUNDARIES" == true || "$PUBLISH_TEST_IMAGE" == true ||
+                "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]] ||
              [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
                        -name MemoryEvidenceRankerTest.java -print -quit)" ]]; then
             tests+=(MemoryEvidenceRankerTest)
           fi
-          if [[ "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ]]; then
+          if [[ "$VERIFY_COST_BOUNDARIES" == true ||
+                "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ]]; then
             tests+=(
               JudgeHighValueMessageBudgetTest
               ExtractChatTopicBudgetTest
@@ -368,8 +388,21 @@ jobs:
               EpisodicEvidenceCodecTest
             )
           fi
+          cost_tests=()
+          if [[ "$VERIFY_COST_BOUNDARIES" == true ]]; then
+            # Keep this order stable for the numeric suite diagnostics (35 onward).
+            cost_tests=(
+              HistoryModerationBudgetTest
+              ModerationPoisonGuardTest
+              ModerationTextNormalizerTest
+              ChatbotMessagingReliabilityTest
+              ChatSummaryReliabilityTest
+              ChatSessionWatchdogReliabilityTest
+            )
+            tests=("${cost_tests[@]}" "${tests[@]}")
+          fi
           compat_tests=()
-          if [[ ( "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ) &&
+          if [[ ( "$VERIFY_COST_BOUNDARIES" == true || "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ) &&
                 "$PUBLISH_TEST_IMAGE" == false && "$MEASURE_TRANSFER" == false && "$PREPARE_RELAY" == false ]]; then
             compat_tests=(
               DifyMessageSseListenerTest
@@ -443,15 +476,40 @@ jobs:
             fi
             echo 'PASS: broker compatibility readiness'
           fi
+          fork_args=()
+          if [[ "$VERIFY_COST_BOUNDARIES" == true ]]; then
+            fork_java="$work/cost-fork/bin/java"
+            mkdir -p -- "${fork_java%/*}"
+            cat >"$fork_java" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          java="${JAVA_HOME:?}/bin/java"
+          uid=$(/usr/bin/id -u)
+          gid=$(/usr/bin/id -g)
+          [[ "$uid" != 0 && "$gid" != 0 && -x "$java" ]]
+          mapfile -d '' -t fork_env < <(/usr/bin/env -0)
+          exec /usr/bin/sudo -n /usr/bin/unshare -n -- /usr/bin/env -i /bin/bash -ec '
+            /usr/sbin/ip link set dev lo up
+            uid="$1"
+            gid="$2"
+            shift 2
+            exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs \
+              -- /usr/bin/env -i -- "$@"
+          ' bash "$uid" "$gid" "${fork_env[@]}" "$java" "$@"
+          SH
+            chmod 0700 "$fork_java"
+            rm -rf -- chatbot/tryfun-chatbot-server/target/surefire-reports
+            fork_args=("-Djvm=$fork_java" -DforkCount=1 -Dcost.boundary.ci=true)
+          fi
           compat_test_count=${#compat_tests[@]}
           test_selector=$(IFS=,; echo "${tests[*]}")
           run_maven focused-tests chatbot -nsu -pl tryfun-chatbot-server -am \
-            "${shared_versions[@]}" "${broker_args[@]}" -Dmaven.test.skip=false -DskipTests=false \
+            "${shared_versions[@]}" "${broker_args[@]}" "${fork_args[@]}" -Dmaven.test.skip=false -DskipTests=false \
             "-Dtest=$test_selector" -Dsurefire.failIfNoSpecifiedTests=false \
             -Dmaven.test.redirectTestOutputToFile=true test
 
           # Reactor siblings may have no matches. Require every selected class in the server.
-          if ! python3 - "$compat_test_count" "${tests[@]}" 2>/dev/null <<'PY'
+          if ! python3 - "$compat_test_count" "${cost_tests[*]}" "${tests[@]}" 2>/dev/null <<'PY'
           import re
           import sys
           import xml.etree.ElementTree as ET
@@ -459,7 +517,19 @@ jobs:
 
           reports = Path("chatbot/tryfun-chatbot-server/target/surefire-reports")
           compat_test_count = int(sys.argv[1])
-          tests = sys.argv[2:]
+          cost = {name: code for code, name in enumerate(sys.argv[2].split(), start=35)}
+          tests = sys.argv[3:]
+          required = set()
+          observed = set()
+          if cost:
+              entries = Path("chatbot/ci/cost-critical-tests.txt").read_text(encoding="utf-8").splitlines()
+              required = set(entries)
+              if (len(required) < 10 or len(required) != len(entries)
+                      or any(not re.fullmatch(r"[A-Za-z_$][\w$]*#[A-Za-z_$][\w$]*", entry, re.ASCII)
+                             for entry in entries)
+                      or "HistoryModerationBudgetTest#costCiForkHasLoopbackOnly" not in required):
+                  sys.exit(1)
+          cost_cases = {}
           compat_cases = 0
           total_cases = 0
           for index, test in enumerate(tests):
@@ -467,7 +537,8 @@ jobs:
               if len(files) != 1:
                   sys.exit(1)
               suite = ET.parse(files[0]).getroot()
-              executed = int(suite.attrib["tests"]) - int(suite.attrib.get("skipped", 0))
+              skipped = int(suite.attrib.get("skipped", 0))
+              executed = int(suite.attrib["tests"]) - skipped
               if executed <= 0:
                   sys.exit(1)
               total_cases += executed
@@ -477,6 +548,18 @@ jobs:
                   if suite.tag != "testsuite":
                       sys.exit(1)
                   compat_cases += executed
+              if cost:
+                  cases = suite.findall("testcase")
+                  if suite.tag != "testsuite" or skipped != 0 or len(cases) != executed:
+                      sys.exit(1)
+                  for case in cases:
+                      if any(child.tag in ("failure", "error", "skipped", "flakyFailure",
+                                           "flakyError", "rerunFailure", "rerunError") for child in case):
+                          sys.exit(1)
+                      if case.attrib["classname"].rsplit(".", 1)[-1] == test:
+                          observed.add(f"{test}#{case.attrib['name'].removesuffix('()')}")
+                  if test in cost:
+                      cost_cases[cost[test]] = executed
 
           metrics = [
               line
@@ -486,8 +569,17 @@ jobs:
           ]
           if not metrics:
               sys.exit(1)
-          for metric in metrics:
-              print(metric.decode("ascii"))
+          if cost:
+              matched = len(required & observed)
+              if matched != len(required):
+                  print(f"FAIL: cost critical cases matched={matched} required={len(required)}")
+                  sys.exit(1)
+              print(f"PASS: cost critical cases={matched}")
+          for code, cases in sorted(cost_cases.items()):
+              print(f"COST_SUITE {code} 0 {cases}")
+          if not cost:
+              for metric in metrics:
+                  print(metric.decode("ascii"))
           print(f"PASS: focused suites={len(tests)} cases={total_cases}")
           if compat_test_count:
               print(f"PASS: compatibility suites={compat_test_count} cases={compat_cases}")
