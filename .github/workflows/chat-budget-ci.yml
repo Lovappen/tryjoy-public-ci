@@ -35,8 +35,12 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: 656c83821922ea820658b0233d5e7a21fe348aa0
-  TEST_CHATBOT_TREE: fb63e72633ba55d359346f2ed4aae2cad2e35e75
+  TEST_CHATBOT_SHA: '8b38f2163905c2c26a8be12ee14238813e317e54'
+  TEST_CHATBOT_TREE: 'd585ca40a2c27569ebcface9becc01e0ae879d8f'
+  LEGACY_TEST_CHATBOT_SHA: '656c83821922ea820658b0233d5e7a21fe348aa0'
+  LEGACY_TEST_CHATBOT_TREE: fb63e72633ba55d359346f2ed4aae2cad2e35e75
+  MODERATION_ARTIFACT: tryfun-spring-boot-starter-moderation
+  MODERATION_VERSION: '1.1.0-tms-once.1'
   COMPAT_CHATBOT_SHA: '2ef81f98fba0d91c25dd685d56068dd16e52949b'
   COMPAT_CHATBOT_TREE: '985e66b9a1d0e29c5d6f0146c1ee08b545ab0aa4'
 
@@ -89,11 +93,16 @@ jobs:
             echo 'FAIL: relay actor guard' >&2
             exit 1
           fi
-          if [[ ( "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ) &&
-                ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" ||
-                  ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
-            echo 'FAIL: TEST image mode requires the pinned commit and a new run' >&2
-            exit 1
+          use_candidate="$VERIFY_CANDIDATE_DEPENDENCY"
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]]; then
+            if [[ "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" ||
+                  "$TEST_CHATBOT_SHA" == "$LEGACY_TEST_CHATBOT_SHA" ||
+                  "$TEST_CHATBOT_TREE" == "$LEGACY_TEST_CHATBOT_TREE" ||
+                  ! "$TEST_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+              echo 'FAIL: TEST image mode requires the updated pinned commit and tree and a new run' >&2
+              exit 1
+            fi
+            use_candidate=true
           fi
           work="$RUNNER_TEMP/chat-budget"
           mkdir "$work"
@@ -148,8 +157,9 @@ jobs:
             exit 1
           fi
           fetch_source tryfun-build 7297b6d8cd93a1f53926a7c4b81c66f6126927fa build-110
-          if [[ "$VERIFY_CANDIDATE_DEPENDENCY" == true ]]; then
-            fetch_source tryfun-build c27e91a27bb50ba499b1ba1d59167fd18531f6e7 build-candidate
+          if [[ "$use_candidate" == true ]]; then
+            fetch_source tryfun-build 957f9ba8191f985a1d0e5c618d2dce34126bc21f build-candidate \
+              8a09b3f6eb92954aec26d1307594d6bed7424d1a
           fi
           fetch_source tryfun-build 08f1bfef1e647fc25f0184f55a6403d3aa2c76e6 build-original
           fetch_source tryfun-build 4efed826a3fc01dbfb192255a56c2efaed4a6e3e build-sr1
@@ -168,7 +178,6 @@ jobs:
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
-          VERIFY_CANDIDATE_DEPENDENCY: ${{ inputs.verify_candidate_dependency }}
         run: |
           set -euo pipefail
           umask 077
@@ -353,9 +362,15 @@ jobs:
 
           # Reuse the User Play Records bootstrap for shared dependency versions.
           install_dependencies build-110 build-110
-          if [[ "$VERIFY_CANDIDATE_DEPENDENCY" == true ]]; then
+          if [[ -d build-candidate ]]; then
+            moderation_jar="$MODERATION_ARTIFACT-$MODERATION_VERSION.jar"
             install_dependencies build-candidate build-candidate \
-              -pl tryfun-starters/tryfun-spring-boot-starter-moderation
+              -pl "tryfun-starters/$MODERATION_ARTIFACT"
+            if ! sha256sum 2>/dev/null <"build-candidate/tryfun-starters/$MODERATION_ARTIFACT/target/$moderation_jar" \
+                >moderation-sha256; then
+              echo 'FAIL: candidate moderation JAR' >&2
+              exit 1
+            fi
           fi
           install_dependencies original-starters build-original/tryfun-starters \
             -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk -am
@@ -617,6 +632,38 @@ jobs:
               unzip -q "$zip" -d image-context
             ) >"$work/package.log" 2>&1; then
               echo 'FAIL: package verification' >&2
+              exit 1
+            fi
+            if ! python3 - "$zip" >>"$work/package.log" 2>&1 <<'PY'
+          import hashlib
+          import os
+          import sys
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+
+          artifact = os.environ["MODERATION_ARTIFACT"]
+          expected_name = f"{artifact}-{os.environ['MODERATION_VERSION']}.jar"
+
+          def is_moderation_jar(entry):
+              name = PurePosixPath(entry.filename).name
+              return name.startswith(f"{artifact}-") and name.endswith(".jar")
+
+          with ZipFile(sys.argv[1]) as distribution:
+              if any(is_moderation_jar(entry) for entry in distribution.infolist()):
+                  raise ValueError("unexpected standalone moderation dependency")
+          application, = Path("image-context").rglob("tryfun-chatbot-server-*.jar")
+          with ZipFile(application) as archive:
+              dependency, = [entry for entry in archive.infolist() if is_moderation_jar(entry)]
+              if dependency.filename != f"BOOT-INF/lib/{expected_name}":
+                  raise ValueError("unexpected moderation dependency")
+              with archive.open(dependency) as source:
+                  actual = hashlib.file_digest(source, "sha256").hexdigest()
+          expected = Path("moderation-sha256").read_text(encoding="ascii").split()[0]
+          if actual != expected:
+              raise ValueError("moderation dependency digest mismatch")
+          PY
+            then
+              echo 'FAIL: packaged moderation JAR verification' >&2
               exit 1
             fi
             zip_hash=$(sha256sum <"$zip")
