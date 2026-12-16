@@ -42,7 +42,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.fork == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 180
     env:
       IMAGE_REPOSITORY: ${{ vars.APP_HOTFIX_IMAGE_REPOSITORY }}
       REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
@@ -189,19 +189,6 @@ jobs:
           ' "$WORK/configs"
           echo 'PASS: verified jar, dependency hashes, and runtime image configuration' >&3
 
-      - name: Prepare private image copy tool
-        if: ${{ inputs.push && !inputs.preflight }}
-        run: |
-          set -euo pipefail
-          if ! command -v skopeo >/dev/null; then
-            if ! (timeout 90s sudo apt-get update &&
-                  timeout 2m sudo apt-get install -y --no-install-recommends skopeo) >/dev/null 2>&1; then
-              echo '::error::Private image copy tool setup failed'
-              exit 1
-            fi
-          fi
-          echo 'PASS: private image copy tool available'
-
       - name: Push private candidate under a new tag
         if: ${{ inputs.push && !inputs.preflight }}
         env:
@@ -213,6 +200,7 @@ jobs:
           trap 'echo "::error::Private candidate failed during $stage" >&3' ERR
           exec >/dev/null 2>&1
           printf '%s\n' "$REGISTRY_TOKEN" | timeout 90s docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+          unset REGISTRY_TOKEN
           echo 'PASS: private registry login' >&3
 
           stage=tag-check
@@ -224,30 +212,19 @@ jobs:
           grep -Eqi 'not found|manifest unknown' "$WORK/tag-inspect"
           echo 'PASS: private candidate tag is unused' >&3
 
-          stage=verified-image-export
-          local_image="app-runtime-hotfix:$CANDIDATE_SHA"
-          export TMPDIR="$WORK"
-          timeout 2m docker save --output "$WORK/reviewed-image.tar" "$local_image"
-          echo 'PASS: locally verified image exported' >&3
-
           stage=upload
-          echo 'STATUS: private image copy started' >&3
-          timeout 28m skopeo copy --retry-times 0 --format v2s2 \
-            --authfile "$DOCKER_CONFIG/config.json" --digestfile "$WORK/published-digest" \
-            "docker-archive:$WORK/reviewed-image.tar:$local_image" "docker://$image" 2>&1 |
-            awk '
-              /^Copying blob / && !layers++ { print "STATUS: copying image layers"; fflush() }
-              /^Writing manifest/ && !manifest++ { print "STATUS: writing image manifest"; fflush() }
-            ' >&3
-          echo 'PASS: private image copy completed' >&3
+          local_image="app-runtime-hotfix:$CANDIDATE_SHA"
+          docker tag "$local_image" "$image"
+          echo 'STATUS: private Docker push started' >&3
+          digest=$(python3 workflow/.github/scripts/observe-private-docker-push.py "$image" "${image##*:}" 3>&3)
+          echo 'PASS: private Docker push completed' >&3
 
           stage=digest-readback
-          digest=$(cat "$WORK/published-digest")
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           observed=$(timeout 60s docker buildx imagetools inspect "$image" |
             awk '$1 == "Digest:" && !found {print $2; found=1}')
           [[ "$observed" == "$digest" ]]
-          echo 'PASS: private registry digest matched image copy' >&3
+          echo 'PASS: private registry digest matched Docker push' >&3
 
           stage=published-image-verification
           published="$IMAGE_REPOSITORY@$digest"
