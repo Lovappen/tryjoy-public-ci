@@ -257,7 +257,7 @@ jobs:
           set -Eeuo pipefail
           exec 3>&1
           stage=prepare
-          trap 'echo "::error::Private App relay failed during $stage" >&3' ERR
+          trap 'rc=$?; printf "::error::Private App relay failed during %s (exit %s)\n" "$stage" "$rc" >&3' ERR
           exec >/dev/null 2>&1
           umask 077
           scripts="$GITHUB_WORKSPACE/workflow/.github/scripts"
@@ -299,23 +299,41 @@ jobs:
           checksum=$(sha256sum <handoff.zip)
           capsule_digest="sha256:${checksum%% *}"
 
-          stage=capsule-transport
+          stage=capsule-transport-layout
+          capsule_bytes=$(stat -c '%s' -- handoff.zip)
+          (( capsule_bytes > 0 && capsule_bytes <= 16 * 1024 * 1024 ))
+          printf 'STATUS: private capsule bytes=%s\n' "$capsule_bytes" >&3
           manifest_type=application/vnd.docker.distribution.manifest.v2+json
           python3 "$scripts/wrap-transfer.py" "$manifest_type"
-          for blob in relay-config.json relay-layer.tar.gz; do
+          for part in config layer; do
+            stage="capsule-transport-$part"
+            case "$part" in
+              config) blob=relay-config.json; upload_timeout=60s ;;
+              layer) blob=relay-layer.tar.gz; upload_timeout=18m ;;
+            esac
+            printf 'STATUS: capsule %s upload started\n' "$part" >&3
             checksum=$(sha256sum <"$blob")
             digest="sha256:${checksum%% *}"
-            uploaded=$(timeout --kill-after=5s 60s regctl blob put "$IMAGE_REPOSITORY" --digest "$digest" <"$blob")
+            uploaded=$(timeout --kill-after=5s "$upload_timeout" regctl blob put "$IMAGE_REPOSITORY" --digest "$digest" <"$blob")
             [[ "$uploaded" == "$digest" ]]
+            printf 'PASS: capsule %s upload\n' "$part" >&3
           done
+
+          stage=capsule-transport-manifest
+          echo 'STATUS: capsule manifest upload started' >&3
           checksum=$(sha256sum <relay-manifest.json)
           transport_digest="sha256:${checksum%% *}"
           transport_ref="$IMAGE_REPOSITORY@$transport_digest"
           uploaded=$(timeout --kill-after=5s 60s regctl manifest put "$transport_ref" --by-digest \
             --content-type "$manifest_type" <relay-manifest.json)
           [[ "$uploaded" == "$transport_digest" ]]
+          echo 'PASS: capsule manifest upload' >&3
+
+          stage=capsule-transport-readback
+          echo 'STATUS: capsule manifest readback started' >&3
           timeout --kill-after=5s 60s regctl manifest get "$transport_ref" --format raw-body >readback.json
           cmp -s -- relay-manifest.json readback.json
+          echo 'PASS: capsule manifest readback' >&3
 
           stage=capsule-verification
           if ! timeout --kill-after=5s 10m python3 "$scripts/receive-transfer.py" --app-base "$BASE_DIGEST" \
