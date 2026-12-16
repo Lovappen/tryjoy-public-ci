@@ -25,10 +25,10 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: 6d677e3367b3cef2853e84e2577b7b41d766e24a
-  TEST_CHATBOT_TREE: 4d5a0e566532ae50d8ec25ebe4b63d13046a4a7c
-  COMPAT_CHATBOT_SHA: 'b2417b778a6fe2474df505c86743dcc25ff7d052'
-  COMPAT_CHATBOT_TREE: 'e8394c0d866ceda9765906920c69440b17abe361'
+  TEST_CHATBOT_SHA: 656c83821922ea820658b0233d5e7a21fe348aa0
+  TEST_CHATBOT_TREE: fb63e72633ba55d359346f2ed4aae2cad2e35e75
+  COMPAT_CHATBOT_SHA: '2ef81f98fba0d91c25dd685d56068dd16e52949b'
+  COMPAT_CHATBOT_TREE: '985e66b9a1d0e29c5d6f0146c1ee08b545ab0aa4'
 
 jobs:
   verify:
@@ -379,6 +379,7 @@ jobs:
               DifyChatServiceCallbackTest
               ProviderFailureQuarantineAndSessionResetTest
               SummaryContentFilterRecoveryTest
+              LTMemoryReliabilityTest
               ChatbotMessagingEventConsumerReliabilityTest
               ChatbotDerivedRecoveryServiceTest
               DifyRecentVisibilityVerificationTest
