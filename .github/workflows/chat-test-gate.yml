@@ -50,8 +50,8 @@ jobs:
       PHASE: ${{ inputs.phase }}
       REPROBE_CHATBOT_SHA: b55ceca381858e866fb8f6dd2cab636166199998
       REPROBE_CHATBOT_TREE: 74b75c339bd2822260fcf871b5417cf9eac589dd
-      FAST_CHATBOT_SHA: 'b1bf37cc8f3cbd36aa0aa49f7a80b67c0bc16560'
-      FAST_CHATBOT_TREE: '39972256078be607246ba9244b6a7fb8c679165c'
+      FAST_CHATBOT_SHA: 'bc38754ad4aee355219a4e2ef643c526debe228f'
+      FAST_CHATBOT_TREE: 'b8b9e7ccab54501cd14f09b2757af30a97feb2ca'
     defaults:
       run:
         shell: bash
