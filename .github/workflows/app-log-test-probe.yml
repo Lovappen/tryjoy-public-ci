@@ -50,12 +50,19 @@ jobs:
 
           code=$(jq -ers 'select(length == 1) | .[0].code | select(type == "number" and . == floor and
             . >= -99999 and . <= 99999)' "$response" 2>/dev/null) || code=unavailable
+          data_shape=$(jq -ers '
+            if length != 1 or (.[0] | type != "object") then "other"
+            elif (.[0] | has("data") | not) then "absent"
+            elif .[0].data == null then "null"
+            else "other"
+            end' "$response" 2>/dev/null) || data_shape=other
+
+          # The baseline serializer omits null fields. Preserve that exact shape.
           passed=false
-          if [[ "$status" == 400 && "$code" == -4 ]] &&
-             jq -es 'length == 1 and (.[0] | type == "object" and has("data") and .data == null)' "$response" >/dev/null 2>&1; then
+          if [[ "$status" == 400 && "$code" == -4 && "$data_shape" == absent ]]; then
             passed=true
           fi
 
-          printf 'http_status=%s response_code=%s trace=%s expected_parameter_error=%s\n' \
-            "$status" "$code" "$trace" "$passed"
+          printf 'http_status=%s response_code=%s trace=%s data_shape=%s expected_parameter_error=%s\n' \
+            "$status" "$code" "$trace" "$data_shape" "$passed"
           [[ "$passed" == true ]]
