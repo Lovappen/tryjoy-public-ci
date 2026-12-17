@@ -84,9 +84,9 @@ jobs:
             [[ "$RELAY" == true && "$PUSH" == false && "$PREFLIGHT" == false &&
                "$IMAGE_REPOSITORY" == ccr.ccs.tencentyun.com/tryjoy/meta-app ]]
             case "$BASELINE_SHA:$CANDIDATE_SHA:$BASE_DIGEST" in
-              e18fc596a4094d32cc3d6290e73121d6df7387de:81f9e601fc53bc042fc06ab7ca3f896d9de60138:sha256:2bc4e23ca9df076077f1b355a6704c276523d29d6ddcdd4821c36a2303c1f7d5)
+              e18fc596a4094d32cc3d6290e73121d6df7387de:0c875a3960f167a177400484c01842c6a30510e5:sha256:2bc4e23ca9df076077f1b355a6704c276523d29d6ddcdd4821c36a2303c1f7d5)
                 echo "OVERLAY_TEST_BASE=true" >> "$GITHUB_ENV" ;;
-              e00c352ee40ae4cd48dbc9f1fa7f71ff49cc3da9:72b74dbd4e6101ef0c58d174d4bcb622a5fc5e27:sha256:c16b91692a663b529ee1cd61b9f4cf571d42ee134c8c01fffbcc7d53345c3499)
+              e00c352ee40ae4cd48dbc9f1fa7f71ff49cc3da9:a581c7716248d5829cee30aa43a70a7e83168d21:sha256:c16b91692a663b529ee1cd61b9f4cf571d42ee134c8c01fffbcc7d53345c3499)
                 echo "OVERLAY_TEST_BASE=false" >> "$GITHUB_ENV" ;;
               *) exit 1 ;;
             esac
@@ -129,18 +129,22 @@ jobs:
         run: |
           set -euo pipefail
           exec 3>&1
-          trap 'echo "::error::Private base image login, pull, or identity verification failed" >&3' ERR
+          stage=registry-login
+          trap 'printf "::error::Base image failed during %s\n" "$stage" >&3' ERR
           exec >/dev/null 2>&1
           printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
           BASE_IMAGE="$IMAGE_REPOSITORY@$BASE_DIGEST"
+          stage=immutable-pull
           docker pull "$BASE_IMAGE"
-          label=$(docker image inspect --format '{{index .Config.Labels "tryfun.git.sha"}}' "$BASE_IMAGE")
+          stage=identity-verification
+          label=$(docker image inspect "$BASE_IMAGE" | jq -r '.[0].Config.Labels["tryfun.git.sha"] // ""')
           if [[ "$STARTER_OVERLAY" == true && "${OVERLAY_TEST_BASE:-}" == true ]]; then
             [[ -z "$label" || "$label" == "$BASELINE_SHA" ]]
           else
             [[ "$label" == "$BASELINE_SHA" ]]
           fi
           docker image inspect "$BASE_IMAGE" | jq -e --arg base "$BASE_IMAGE" '.[0].RepoDigests | index($base) != null'
+          stage=registry-logout
           docker logout "$REGISTRY"
           echo 'PASS: private immutable base image' >&3
 
@@ -184,7 +188,8 @@ jobs:
           set -euo pipefail
           set +x
           exec 3>&1
-          trap 'echo "::error::Pinned starter fetch, build, or test count verification failed" >&3' ERR
+          stage=source-checkout
+          trap 'printf "::error::Pinned starter failed during %s\n" "$stage" >&3' ERR
           exec >/dev/null 2>&1
           umask 077
           [[ -n "$SOURCE_TOKEN" ]]
@@ -198,6 +203,8 @@ jobs:
           unset auth
           git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
           [[ "$(git rev-parse HEAD)" == "$STARTER_SOURCE_SHA" ]]
+          echo 'PASS: pinned starter source checkout' >&3
+          stage=maven-build
           settings="$WORK/starter-settings.xml"
           cat > "$settings" <<'SETTINGS'
           <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
@@ -212,6 +219,11 @@ jobs:
           SETTINGS
           module=tryfun-starters/tryfun-spring-boot-starter
           mvn -B -ntp -s "$settings" -Dmaven.repo.local="$WORK/maven-repo" -DskipTests install -pl "$module" -am
+          starter="$PWD/$module/target/tryfun-spring-boot-starter-1.1.2.jar"
+          lombok="$WORK/maven-repo/org/projectlombok/lombok/1.18.44/lombok-1.18.44.jar"
+          [[ -s "$starter" && -s "$lombok" ]]
+          echo 'PASS: pinned starter build' >&3
+          stage=unit-tests
           mvn -B -ntp -s "$settings" -Dmaven.repo.local="$WORK/maven-repo" -pl "$module" -DskipTests=false \
             -Dtest=com.tryfun.web.servlet.ControllerLogAspectTest test
           report="$module/target/surefire-reports/TEST-com.tryfun.web.servlet.ControllerLogAspectTest.xml"
@@ -226,9 +238,10 @@ jobs:
           if len(suite.findall("testcase")) != 5:
               sys.exit(1)
           PYTHON
-          starter="$PWD/$module/target/tryfun-spring-boot-starter-1.1.2.jar"
-          [[ -s "$starter" ]]
-          echo "STARTER_JAR=$starter" >> "$GITHUB_ENV"
+          {
+            echo "STARTER_JAR=$starter"
+            echo "LOMBOK_JAR=$lombok"
+          } >> "$GITHUB_ENV"
           echo 'PASS: pinned starter tests (5 passed, 0 skipped, 0 failures, 0 errors)' >&3
 
       - name: Build runtime overlay and preserve image dependencies
@@ -239,7 +252,8 @@ jobs:
         run: |
           set -euo pipefail
           exec 3>&1
-          trap 'echo "::error::Production class overlay or image validation failed" >&3' ERR
+          stage=base-jar-extraction
+          trap 'printf "::error::Runtime image failed during %s\n" "$stage" >&3' ERR
           exec >/dev/null 2>&1
           BASE_IMAGE="$IMAGE_REPOSITORY@$BASE_DIGEST"
           container=""
@@ -256,17 +270,21 @@ jobs:
           [[ "$owner" =~ ^[0-9]+:[0-9]+$ && "$mode" =~ ^[0-7]{3}$ ]]
           container=$(docker create "$BASE_IMAGE")
           docker cp "$container:$jar" "$WORK/base.jar"
+          stage=jar-overlay
           if [[ "$STARTER_OVERLAY" == true ]]; then
             [[ "$jar" == /home/webapps/tryfun-app/tryfun-app-1.18.0-SNAPSHOT.jar ]]
+            python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'
             python3 workflow/.github/scripts/overlay-boot-starter.py \
               --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
-              --output "$WORK/context/hotfix.jar" --starter-jar "$STARTER_JAR"
+              --output "$WORK/context/hotfix.jar" --starter-jar "$STARTER_JAR" --lombok-jar "$LOMBOK_JAR"
           else
             [[ "$CORE_SHA256" =~ ^[a-f0-9]{64}$ ]]
             python3 workflow/.github/scripts/overlay-boot-classes.py \
               --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
               --output "$WORK/context/hotfix.jar" --core-sha256 "$CORE_SHA256" --allowed-paths "$APPROVED_PATHS"
           fi
+          echo 'PASS: verified runtime jar overlay' >&3
+          stage=image-build
           tag="hotfix-${CANDIDATE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           {
             printf 'FROM %s\n' "$BASE_IMAGE"
@@ -274,6 +292,7 @@ jobs:
             printf 'LABEL tryfun.git.sha=%s tryfun.image.tag=%s\n' "$CANDIDATE_SHA" "$tag"
           } > "$WORK/context/Dockerfile"
           docker build --pull=false --network none --tag "app-runtime-hotfix:$CANDIDATE_SHA" "$WORK/context"
+          stage=image-verification
           for image in "$BASE_IMAGE" "app-runtime-hotfix:$CANDIDATE_SHA"; do
             docker image inspect "$image" | jq -S '.[0] | {
               Architecture, Os, Variant, layers: .RootFS.Layers,
