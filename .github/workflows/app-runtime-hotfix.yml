@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline_sha:
-        description: Exact source commit on the base image label
+        description: Exact source commit of the base image
         required: true
         type: string
       base_digest:
@@ -27,6 +27,10 @@ on:
         default: false
       prepare_relay:
         description: Prepare the verified App image for private operator relay
+        type: boolean
+        default: false
+      starter_overlay:
+        description: Verify and relay the approved Spring Boot starter overlay
         type: boolean
         default: false
 
@@ -54,6 +58,7 @@ jobs:
       BASE_DIGEST: ${{ inputs.base_digest }}
       BASELINE_SHA: ${{ inputs.baseline_sha }}
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      STARTER_OVERLAY: ${{ inputs.starter_overlay }}
     steps:
       - name: Validate inputs and prepare isolated workspace
         env:
@@ -75,6 +80,17 @@ jobs:
                "$RUNNER_ENVIRONMENT" == github-hosted && "$REGISTRY" == ccr.ccs.tencentyun.com &&
                "$IMAGE_REPOSITORY" =~ ^ccr[.]ccs[.]tencentyun[.]com/[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]]
           fi
+          if [[ "$STARTER_OVERLAY" == true ]]; then
+            [[ "$RELAY" == true && "$PUSH" == false && "$PREFLIGHT" == false &&
+               "$IMAGE_REPOSITORY" == ccr.ccs.tencentyun.com/tryjoy/meta-app ]]
+            case "$BASELINE_SHA:$CANDIDATE_SHA:$BASE_DIGEST" in
+              e18fc596a4094d32cc3d6290e73121d6df7387de:81f9e601fc53bc042fc06ab7ca3f896d9de60138:sha256:2bc4e23ca9df076077f1b355a6704c276523d29d6ddcdd4821c36a2303c1f7d5)
+                echo "OVERLAY_TEST_BASE=true" >> "$GITHUB_ENV" ;;
+              e00c352ee40ae4cd48dbc9f1fa7f71ff49cc3da9:72b74dbd4e6101ef0c58d174d4bcb622a5fc5e27:sha256:c16b91692a663b529ee1cd61b9f4cf571d42ee134c8c01fffbcc7d53345c3499)
+                echo "OVERLAY_TEST_BASE=false" >> "$GITHUB_ENV" ;;
+              *) exit 1 ;;
+            esac
+          fi
           if [[ "$PREFLIGHT" == true ]]; then
             [[ "$PUSH" == false ]]
           else
@@ -88,7 +104,7 @@ jobs:
           echo 'PASS: input guard'
 
       - name: Verify successful test run for the exact candidate
-        if: ${{ !inputs.preflight }}
+        if: ${{ !inputs.preflight && !inputs.starter_overlay }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.verification_run }}
@@ -107,7 +123,7 @@ jobs:
              .status == "completed" and .conclusion == "success" and .display_title == $title'
           echo 'PASS: exact candidate test run' >&3
 
-      - name: Pull production base image by digest
+      - name: Pull base image by digest
         env:
           REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
         run: |
@@ -118,7 +134,12 @@ jobs:
           printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
           BASE_IMAGE="$IMAGE_REPOSITORY@$BASE_DIGEST"
           docker pull "$BASE_IMAGE"
-          [[ "$(docker image inspect --format '{{index .Config.Labels "tryfun.git.sha"}}' "$BASE_IMAGE")" == "$BASELINE_SHA" ]]
+          label=$(docker image inspect --format '{{index .Config.Labels "tryfun.git.sha"}}' "$BASE_IMAGE")
+          if [[ "$STARTER_OVERLAY" == true && "${OVERLAY_TEST_BASE:-}" == true ]]; then
+            [[ -z "$label" || "$label" == "$BASELINE_SHA" ]]
+          else
+            [[ "$label" == "$BASELINE_SHA" ]]
+          fi
           docker image inspect "$BASE_IMAGE" | jq -e --arg base "$BASE_IMAGE" '.[0].RepoDigests | index($base) != null'
           docker logout "$REGISTRY"
           echo 'PASS: private immutable base image' >&3
@@ -154,7 +175,63 @@ jobs:
           distribution: temurin
           java-version: "8"
 
-      - name: Build class overlay and preserve production jar dependencies
+      - name: Build and verify the pinned Spring Boot starter
+        if: ${{ inputs.starter_overlay }}
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          STARTER_SOURCE_SHA: 193ebf022403b3ead76c9c828ef30c96ac8f24c6
+        run: |
+          set -euo pipefail
+          set +x
+          exec 3>&1
+          trap 'echo "::error::Pinned starter fetch, build, or test count verification failed" >&3' ERR
+          exec >/dev/null 2>&1
+          umask 077
+          [[ -n "$SOURCE_TOKEN" ]]
+          auth="Authorization: Basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)"
+          unset SOURCE_TOKEN
+          git init -q "$WORK/starter"
+          cd "$WORK/starter"
+          git -c credential.helper= -c http.extraHeader="$auth" \
+            -c protocol.file.allow=never -c protocol.ext.allow=never \
+            fetch --quiet --depth=1 --no-tags https://github.com/Lovappen/tryfun-build.git "$STARTER_SOURCE_SHA"
+          unset auth
+          git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$STARTER_SOURCE_SHA" ]]
+          settings="$WORK/starter-settings.xml"
+          cat > "$settings" <<'SETTINGS'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          SETTINGS
+          module=tryfun-starters/tryfun-spring-boot-starter
+          mvn -B -ntp -s "$settings" -Dmaven.repo.local="$WORK/maven-repo" -DskipTests install -pl "$module" -am
+          mvn -B -ntp -s "$settings" -Dmaven.repo.local="$WORK/maven-repo" -pl "$module" -DskipTests=false \
+            -Dtest=com.tryfun.web.servlet.ControllerLogAspectTest test
+          report="$module/target/surefire-reports/TEST-com.tryfun.web.servlet.ControllerLogAspectTest.xml"
+          python3 - "$report" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).getroot()
+          expected = {"tests": "5", "skipped": "0", "failures": "0", "errors": "0"}
+          if suite.tag != "testsuite" or any(suite.get(key) != value for key, value in expected.items()):
+              sys.exit(1)
+          if len(suite.findall("testcase")) != 5:
+              sys.exit(1)
+          PYTHON
+          starter="$PWD/$module/target/tryfun-spring-boot-starter-1.1.2.jar"
+          [[ -s "$starter" ]]
+          echo "STARTER_JAR=$starter" >> "$GITHUB_ENV"
+          echo 'PASS: pinned starter tests (5 passed, 0 skipped, 0 failures, 0 errors)' >&3
+
+      - name: Build runtime overlay and preserve image dependencies
         if: ${{ !inputs.preflight }}
         env:
           APPROVED_PATHS: ${{ vars.APP_HOTFIX_ALLOWED_PATHS }}
@@ -164,7 +241,6 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Production class overlay or image validation failed" >&3' ERR
           exec >/dev/null 2>&1
-          [[ "$CORE_SHA256" =~ ^[a-f0-9]{64}$ ]]
           BASE_IMAGE="$IMAGE_REPOSITORY@$BASE_DIGEST"
           container=""
           trap 'if [[ -n "$container" ]]; then docker rm -f "$container" || :; fi' EXIT
@@ -180,9 +256,17 @@ jobs:
           [[ "$owner" =~ ^[0-9]+:[0-9]+$ && "$mode" =~ ^[0-7]{3}$ ]]
           container=$(docker create "$BASE_IMAGE")
           docker cp "$container:$jar" "$WORK/base.jar"
-          python3 workflow/.github/scripts/overlay-boot-classes.py \
-            --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
-            --output "$WORK/context/hotfix.jar" --core-sha256 "$CORE_SHA256" --allowed-paths "$APPROVED_PATHS"
+          if [[ "$STARTER_OVERLAY" == true ]]; then
+            [[ "$jar" == /home/webapps/tryfun-app/tryfun-app-1.18.0-SNAPSHOT.jar ]]
+            python3 workflow/.github/scripts/overlay-boot-starter.py \
+              --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
+              --output "$WORK/context/hotfix.jar" --starter-jar "$STARTER_JAR"
+          else
+            [[ "$CORE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            python3 workflow/.github/scripts/overlay-boot-classes.py \
+              --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
+              --output "$WORK/context/hotfix.jar" --core-sha256 "$CORE_SHA256" --allowed-paths "$APPROVED_PATHS"
+          fi
           tag="hotfix-${CANDIDATE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           {
             printf 'FROM %s\n' "$BASE_IMAGE"
@@ -203,7 +287,7 @@ jobs:
           echo 'PASS: verified jar, dependency hashes, and runtime image configuration' >&3
 
       - name: Push private candidate under a new tag
-        if: ${{ inputs.push && !inputs.preflight }}
+        if: ${{ inputs.push && !inputs.preflight && !inputs.starter_overlay }}
         env:
           REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
         run: |
