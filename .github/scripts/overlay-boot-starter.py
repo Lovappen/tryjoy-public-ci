@@ -3,12 +3,14 @@
 import argparse
 import copy
 import hashlib
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import traceback
 from pathlib import Path
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 
 POM = "tryfun-app/pom.xml"
@@ -24,9 +26,14 @@ MANIFEST = "META-INF/MANIFEST.MF"
 MAVEN_PROPERTIES = "META-INF/maven/com.tryfun/tryfun-spring-boot-starter/pom.properties"
 
 
+
+class OverlayCheckError(ValueError):
+    pass
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise OverlayCheckError(message)
 
 
 def git(source, *args):
@@ -316,7 +323,40 @@ def overlay(base_jar, output, starter_jar, source, lombok):
     print("Verified Spring Boot starter overlay")
 
 
-if __name__ == "__main__":
+def report_failure(error):
+    # Traceback source text and exception messages may contain private data.
+    # Emit only static Python helper names and locations from this script.
+    kinds = {
+        OverlayCheckError: "check",
+        subprocess.CalledProcessError: "subprocess",
+        FileNotFoundError: "file-not-found",
+        PermissionError: "permission",
+        BadZipFile: "zip-format",
+        KeyError: "missing-key",
+        UnicodeError: "encoding",
+        ValueError: "value",
+        OSError: "io",
+    }
+    kind = next((label for exception_type, label in kinds.items()
+                 if isinstance(error, exception_type)), "unexpected")
+    helpers = {
+        "main", "overlay", "verify_candidate", "archive_entries", "digest",
+        "write_archive", "verify_fix", "javap", "class_view", "manifest_view",
+        "verify_unchanged_starter_content", "compile_and_verify_request", "git",
+    }
+    locations = [
+        f"{frame.f_code.co_name}@{line}"
+        for frame, line in traceback.walk_tb(error.__traceback__)
+        if frame.f_code.co_filename == __file__ and frame.f_code.co_name in helpers
+    ]
+    message = f"::error::Starter overlay {kind} at {'/'.join(locations) or 'entrypoint'}\n"
+    try:
+        os.write(3, message.encode("ascii"))
+    except OSError:
+        raise SystemExit(1) from None
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--baseline", required=True)
@@ -329,3 +369,11 @@ if __name__ == "__main__":
     require(args.output.resolve() not in {args.base_jar.resolve(), args.starter_jar.resolve()},
             "Output must be distinct from both input archives")
     overlay(args.base_jar, args.output, args.starter_jar.resolve(), args.source, args.lombok_jar.resolve())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        report_failure(error)
+        raise SystemExit(1) from None
