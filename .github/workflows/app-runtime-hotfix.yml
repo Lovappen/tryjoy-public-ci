@@ -296,16 +296,45 @@ jobs:
           } > "$WORK/context/Dockerfile"
           docker build --pull=false --network none --tag "app-runtime-hotfix:$CANDIDATE_SHA" "$WORK/context"
           stage=image-verification
-          for image in "$BASE_IMAGE" "app-runtime-hotfix:$CANDIDATE_SHA"; do
-            docker image inspect "$image" | jq -S '.[0] | {
-              Architecture, Os, Variant, layers: .RootFS.Layers,
-              config: (.Config | del(.Labels["tryfun.git.sha"], .Labels["tryfun.image.tag"]))
-            }'
-          done > "$WORK/configs"
-          jq -e -s '
-            (.[0] | del(.layers)) == (.[1] | del(.layers)) and
-            .[0].layers == .[1].layers[:-1]
-          ' "$WORK/configs"
+          if [[ "$STARTER_OVERLAY" == true && "$OVERLAY_TEST_BASE" == true ]]; then
+            stage=image-inspect
+            docker image inspect "$BASE_IMAGE" "app-runtime-hotfix:$CANDIDATE_SHA" > "$WORK/image-inspect"
+            stage=image-labels
+            jq -e --arg sha "$CANDIDATE_SHA" --arg tag "$tag" '
+              def labels: .Config.Labels | if . == null then {} else . end;
+              length == 2 and
+              ([.[] | labels | type] == ["object", "object"]) and
+              (.[1].Config.Labels["tryfun.git.sha"] == $sha) and
+              (.[1].Config.Labels["tryfun.image.tag"] == $tag) and
+              ((.[0] | labels | del(.["tryfun.git.sha"], .["tryfun.image.tag"])) ==
+               (.[1] | labels | del(.["tryfun.git.sha"], .["tryfun.image.tag"])))
+            ' "$WORK/image-inspect"
+            stage=image-configuration
+            jq -e '
+              (.[0].Config | del(.Labels)) == (.[1].Config | del(.Labels))
+            ' "$WORK/image-inspect"
+            stage=image-platform
+            jq -e '
+              (.[0] | {Architecture, Os, Variant}) == (.[1] | {Architecture, Os, Variant})
+            ' "$WORK/image-inspect"
+            stage=image-layers
+            jq -e '
+              .[0].RootFS.Layers as $base | .[1].RootFS.Layers as $target |
+              ($base | type) == "array" and ($target | type) == "array" and
+              ($target | length) == (($base | length) + 1) and $base == $target[:-1]
+            ' "$WORK/image-inspect"
+          else
+            for image in "$BASE_IMAGE" "app-runtime-hotfix:$CANDIDATE_SHA"; do
+              docker image inspect "$image" | jq -S '.[0] | {
+                Architecture, Os, Variant, layers: .RootFS.Layers,
+                config: (.Config | del(.Labels["tryfun.git.sha"], .Labels["tryfun.image.tag"]))
+              }'
+            done > "$WORK/configs"
+            jq -e -s '
+              (.[0] | del(.layers)) == (.[1] | del(.layers)) and
+              .[0].layers == .[1].layers[:-1]
+            ' "$WORK/configs"
+          fi
           echo 'PASS: verified jar, dependency hashes, and runtime image configuration' >&3
 
       - name: Push private candidate under a new tag
