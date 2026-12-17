@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
@@ -18,12 +19,13 @@ DTO_CLASS = "com/tryfun/app/bean/bo/signin/BindPhonePrecheckRequest.class"
 DTO = "tryfun-app/src/main/java/" + DTO_CLASS.removesuffix(".class") + ".java"
 DTO_FIELDS = ("pendingToken", "countryCode", "phoneNumber")
 ORIGINAL = "BOOT-INF/lib/tryfun-spring-boot-starter-1.1.0.jar"
-UPGRADED = "BOOT-INF/lib/tryfun-spring-boot-starter-1.1.2.jar"
+UPGRADED = "BOOT-INF/lib/tryfun-spring-boot-starter-1.1.2-runtime.jar"
 ASPECT = "com/tryfun/web/servlet/ControllerLogAspect.class"
+SWITCH_MAP = ASPECT.removesuffix(".class") + "$1.class"
 INDEXES = ("BOOT-INF/classpath.idx", "BOOT-INF/layers.idx")
 BASE_STARTER_SHA256 = "7b02a82870bad1f532e26618dc9d248e7b8035d79bbad02db7b0608d875ebae3"
-MANIFEST = "META-INF/MANIFEST.MF"
 MAVEN_PROPERTIES = "META-INF/maven/com.tryfun/tryfun-spring-boot-starter/pom.properties"
+MAVEN_POM = MAVEN_PROPERTIES.replace("pom.properties", "pom.xml")
 
 
 
@@ -130,79 +132,65 @@ def javap(jar, *options, class_name=None):
     ).splitlines()
 
 
-def class_view(jar, name):
-    """Compare instructions, signatures, access flags, annotations and bootstrap methods."""
-    lines = javap(jar, "-private", "-verbose", class_name=name)
-    body = lines.index("{")
-    declarations = [
-        re.sub(r"#\d+", "#", line.partition("//")[0]).strip() + line.partition("//")[2].strip()
-        for line in lines[:body]
-        if re.match(r"  (?:minor version:|major version:|flags:|this_class:|super_class:)", line)
-    ]
-    debug_indent = None
-    for line in lines[body:]:
-        text = line.strip()
-        if not text:
-            continue
-        indent = len(line) - len(line.lstrip())
-        if debug_indent is not None and indent > debug_indent:
-            continue
-        debug_indent = None
-        if text in {"LineNumberTable:", "LocalVariableTable:", "LocalVariableTypeTable:"}:
-            debug_indent = indent
-            continue
-        # javap prints annotations first as constant-pool encodings and then as
-        # decoded types and values. Only the decoded representation is stable.
-        if re.fullmatch(r"\d+: #\d+\(.*\)", text):
-            continue
-        if re.match(r"(?:value|[A-Za-z_$][\w$]*)=", text):
-            declarations.append(text)
-            continue
-        operands, separator, resolved = text.partition("//")
-        declarations.append(" ".join(re.sub(r"#\d+", "#", operands).split())
-                            + separator + resolved.strip())
-    return declarations
-
-
-def manifest_view(archive):
-    contents = archive.read(MANIFEST).decode("utf-8").replace("\r\n", "\n")
-    build_metadata = ("Created-By: ", "Build-Jdk-Spec: ", "Java-Version: ")
-    return tuple(line for line in contents.splitlines() if not line.startswith(build_metadata))
-
-
-def verify_unchanged_starter_content(old_jar, starter_jar, old, starter):
-    old_files = {entry.filename for entry in old.infolist() if not entry.is_dir()}
-    new_files = {entry.filename for entry in starter.infolist() if not entry.is_dir()}
-    require(old_files == new_files, "Starter class or resource entries changed")
-    maven_metadata = {MAVEN_PROPERTIES, MAVEN_PROPERTIES.replace("pom.properties", "pom.xml")}
-    for name in sorted(old_files - {ASPECT, MANIFEST} - maven_metadata):
-        if digest(old, name) == digest(starter, name):
-            continue
-        require(name.endswith(".class") and class_view(old_jar, name) == class_view(starter_jar, name),
-                f"Starter changed content outside ControllerLogAspect: {name}")
-    require(manifest_view(old) == manifest_view(starter), "Starter runtime manifest attributes changed")
+def switch_map_view(jar):
+    lines = javap(jar, "-private", "-s", "-c", class_name=SWITCH_MAP)
+    # Compare the complete generated initializer, replacing only constant-pool
+    # operands. Keep resolved field references, numeric cases and exception ranges.
+    result = []
+    for line in lines:
+        instruction, separator, resolved = line.strip().partition("//")
+        if re.match(r"\d+:\s+\w+\s+#\d+", instruction):
+            require(separator and resolved.strip(), "Unresolved switch-map bytecode operand")
+            instruction = re.sub(r"#\d+", "#", instruction, count=1)
+        result.append(" ".join(instruction.split()) + separator + resolved.strip())
+    return result
 
 
 def verify_fix(old_jar, starter_jar, old, starter):
-    require(ASPECT in archive_entries(old), "The base starter has no controller logging aspect")
-    require(ASPECT in archive_entries(starter), "The 1.1.2 starter has no controller logging aspect")
-    require(not any(name.startswith(("BOOT-INF/", "META-INF/versions/")) for name in starter.namelist()),
+    archive_entries(old)
+    archive_entries(starter)
+    old_files = {entry.filename for entry in old.infolist() if not entry.is_dir()}
+    new_files = {entry.filename for entry in starter.infolist() if not entry.is_dir()}
+    require(old_files == new_files, "Starter class or resource entries changed")
+    allowed = {ASPECT, SWITCH_MAP, MAVEN_PROPERTIES, MAVEN_POM}
+    require(allowed <= old_files, "Expected both aspect classes and Maven identity metadata")
+    require(not any(name.startswith(("BOOT-INF/", "META-INF/versions/")) for name in new_files),
             "Expected a plain starter JAR with no versioned classes")
     properties = starter.read(MAVEN_PROPERTIES).splitlines()
     require({b"groupId=com.tryfun", b"artifactId=tryfun-spring-boot-starter", b"version=1.1.2"}
             <= set(properties), "Replacement does not identify itself as the 1.1.2 starter")
-    old_class = old.read(ASPECT)
-    new_class = starter.read(ASPECT)
-    require(old_class[:4] == new_class[:4] == b"\xca\xfe\xba\xbe", "Invalid aspect bytecode")
-    require(old_class[4:8] == new_class[4:8] == b"\x00\x00\x004",
-            "The old and fixed aspects must both target Java 8")
+    pom = ET.fromstring(starter.read(MAVEN_POM))
+    maven = {"m": "http://maven.apache.org/POM/4.0.0"}
+    require(pom.findtext("m:parent/m:groupId", namespaces=maven) == "com.tryfun"
+            and pom.findtext("m:artifactId", namespaces=maven) == "tryfun-spring-boot-starter"
+            and pom.findtext("m:version", namespaces=maven) == "1.1.2",
+            "Replacement POM does not identify the 1.1.2 starter")
+    java8_header = b"\xca\xfe\xba\xbe\x00\x00\x004"
+    for name in (ASPECT, SWITCH_MAP):
+        require(old.read(name)[:8] == starter.read(name)[:8] == java8_header,
+                "Both old and fixed aspect classes must target Java 8")
     require(javap(old_jar, "-protected", "-s") == javap(starter_jar, "-protected", "-s"),
             "ControllerLogAspect JVM signatures changed")
+    require(switch_map_view(old_jar) == switch_map_view(starter_jar),
+            "ControllerLogAspect LogLevel switch map changed")
     bytecode = "\n".join(javap(starter_jar, "-private", "-c"))
     require("private boolean shouldSkipArg(java.lang.Object);" in bytecode
             and "Method shouldSkipArg:(Ljava/lang/Object;)Z" in bytecode
             and "class org/springframework/validation/Errors" in bytecode,
             "Replacement does not contain the framework argument filter")
+    map_field = "ControllerLogAspect$1.$SwitchMap$org$springframework$boot$logging$LogLevel:[I"
+    require(map_field in bytecode, "Replacement aspect does not reference the verified switch map")
+
+
+def build_runtime_starter(old_jar, starter_jar, runtime, starter):
+    with ZipFile(old_jar) as old:
+        verify_fix(old_jar, starter_jar, old, starter)
+        names = (ASPECT, SWITCH_MAP, MAVEN_PROPERTIES, MAVEN_POM)
+        replacements = {name: (name, starter.read(name)) for name in names}
+        write_archive(old, runtime, replacements)
+    with ZipFile(runtime) as result:
+        require(all(digest(result, name) == digest(starter, name) for name in names),
+                "The runtime starter does not contain the verified replacement bytes")
 
 
 def compile_and_verify_request(source, original, scratch, lombok):
@@ -282,6 +270,7 @@ def overlay(base_jar, output, starter_jar, source, lombok):
         scratch = Path(workdir)
         old_jar = scratch / "old.jar"
         candidate = scratch / "candidate.jar"
+        runtime_starter = scratch / Path(UPGRADED).name
         with ZipFile(base_jar) as original, ZipFile(starter_jar) as starter:
             names = archive_entries(original)
             require(original.infolist() and original.infolist()[0].header_offset == 0,
@@ -301,13 +290,11 @@ def overlay(base_jar, output, starter_jar, source, lombok):
                     "Nested starter differs from the starter measured in both environments")
             with original.open(ORIGINAL) as stream, old_jar.open("wb") as target:
                 shutil.copyfileobj(stream, target)
-            with ZipFile(old_jar) as old:
-                verify_fix(old_jar, starter_jar, old, starter)
-                verify_unchanged_starter_content(old_jar, starter_jar, old, starter)
+            build_runtime_starter(old_jar, starter_jar, runtime_starter, starter)
             dto_entry = "BOOT-INF/classes/" + DTO_CLASS
             require(dto_entry in names, "The baseline application has no approved request class")
             fixed_request = compile_and_verify_request(source, original, scratch, lombok)
-            changes = {ORIGINAL: (UPGRADED, starter_jar), dto_entry: (dto_entry, fixed_request)}
+            changes = {ORIGINAL: (UPGRADED, runtime_starter), dto_entry: (dto_entry, fixed_request)}
             for index in INDEXES:
                 contents = original.read(index)
                 token = ORIGINAL.encode()
@@ -341,8 +328,8 @@ def report_failure(error):
                  if isinstance(error, exception_type)), "unexpected")
     helpers = {
         "main", "overlay", "verify_candidate", "archive_entries", "digest",
-        "write_archive", "verify_fix", "javap", "class_view", "manifest_view",
-        "verify_unchanged_starter_content", "compile_and_verify_request", "git",
+        "write_archive", "verify_fix", "javap", "switch_map_view",
+        "build_runtime_starter", "compile_and_verify_request", "git",
     }
     locations = [
         f"{frame.f_code.co_name}@{line}"
