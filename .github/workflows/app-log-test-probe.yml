@@ -1,0 +1,61 @@
+name: App TEST parameter probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: app-log-test-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Send one invalid parameter request
+        env:
+          TEST_ORIGIN: ${{ vars.APP_LOG_TEST_PROBE_ORIGIN }}
+          PROBE_PATH: ${{ vars.APP_LOG_TEST_PROBE_PATH }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TEST_ORIGIN" =~ ^https://t-[a-z0-9-]+\.lovappen\.cn$ ||
+                ! "$PROBE_PATH" =~ ^/api(/[a-z0-9-]+)+$ ]]; then
+            echo '::error::Invalid TEST probe configuration'
+            exit 1
+          fi
+
+          # Restrict dispatches to the reviewed TEST endpoint.
+          endpoint="$TEST_ORIGIN$PROBE_PATH"
+          checksum=$(printf '%s' "$endpoint" | sha256sum)
+          if [[ "${checksum%% *}" != 77d607744d80209ced524f5748aab0f2c084b4c861639e3f3033ad7d720b0202 ]]; then
+            echo '::error::Unapproved TEST probe endpoint'
+            exit 1
+          fi
+
+          trace="app-log-probe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          response=$(mktemp)
+          trap 'rm -f -- "$response"' EXIT
+
+          if ! status=$(curl --disable --silent --proto '=https' --max-redirs 0 \
+            --retry 0 --connect-timeout 8 --max-time 20 --max-filesize 65536 \
+            --request POST --header 'Content-Type: application/json' \
+            --header "X-Request-ID: $trace" --user-agent "$trace" \
+            --data-binary '{}' --output "$response" --write-out '%{http_code}' \
+            "$endpoint"); then
+            status=000
+          fi
+
+          code=$(jq -ers 'select(length == 1) | .[0].code | select(type == "number" and . == floor and
+            . >= -99999 and . <= 99999)' "$response" 2>/dev/null) || code=unavailable
+          passed=false
+          if [[ "$status" == 400 && "$code" == -4 ]] &&
+             jq -es 'length == 1 and (.[0] | type == "object" and has("data") and .data == null)' "$response" >/dev/null 2>&1; then
+            passed=true
+          fi
+
+          printf 'http_status=%s response_code=%s trace=%s expected_parameter_error=%s\n' \
+            "$status" "$code" "$trace" "$passed"
+          [[ "$passed" == true ]]
