@@ -272,8 +272,11 @@ jobs:
           docker cp "$container:$jar" "$WORK/base.jar"
           stage=jar-overlay
           if [[ "$STARTER_OVERLAY" == true ]]; then
+            stage=starter-jar-path
             [[ "$jar" == /home/webapps/tryfun-app/tryfun-app-1.18.0-SNAPSHOT.jar ]]
+            stage=starter-python-version
             python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+            stage=starter-overlay-verification
             python3 workflow/.github/scripts/overlay-boot-starter.py \
               --source "$WORK/source" --baseline "$BASELINE_SHA" --base-jar "$WORK/base.jar" \
               --output "$WORK/context/hotfix.jar" --starter-jar "$STARTER_JAR" --lombok-jar "$LOMBOK_JAR"
