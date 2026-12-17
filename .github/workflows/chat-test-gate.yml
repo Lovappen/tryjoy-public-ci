@@ -50,8 +50,8 @@ jobs:
       PHASE: ${{ inputs.phase }}
       REPROBE_CHATBOT_SHA: b55ceca381858e866fb8f6dd2cab636166199998
       REPROBE_CHATBOT_TREE: 74b75c339bd2822260fcf871b5417cf9eac589dd
-      FAST_CHATBOT_SHA: '847b62a927064db2ee020f62d6888fec7136910e'
-      FAST_CHATBOT_TREE: 'd55b072733b86c7c810322cdd3e7045adae7dc79'
+      FAST_CHATBOT_SHA: '8a5c61676fbc2df799fa7682f4143eb5e4116b39'
+      FAST_CHATBOT_TREE: '63c0f336bded1008ed94abb6a950cfb0da86cc4e'
     defaults:
       run:
         shell: bash
@@ -215,8 +215,8 @@ jobs:
           case "$PHASE" in
             auth) chatbot_sha=a7275022b40769f0658f582b450c85e60be38bf3 ;;
             smoke-first|smoke-rest|full|recover)
-              chatbot_sha=3046bcbd94fa75a8297415bda1f73da1d3974206
-              chatbot_tree=5b5f72d18dcc7f18f05f1f91c81bfd11ab0ff528
+              chatbot_sha=10c88f098fda19f9ac32c40a49693e5db6d5d7e5
+              chatbot_tree=d17ed12ad80aee3f4e6b5482eeecca711716d3c6
               ;;
             reprobe) chatbot_sha="$REPROBE_CHATBOT_SHA" ;;
             fast-first|fast-rest|fast-recover)
