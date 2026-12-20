@@ -35,8 +35,8 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: 'fd0eac78ef8cf4f6f84b13b7d9e894047e2a56bb'
-  TEST_CHATBOT_TREE: '24bf37a6cf6cf5e3f9427e8e530c8aebc40ca552'
+  TEST_CHATBOT_SHA: '4ee02a201f3eae83d210198f7b46ba0eae0958f8'
+  TEST_CHATBOT_TREE: 'aa7ca21e1549b656f8338f50736cabb6a41e6c87'
   LEGACY_TEST_CHATBOT_SHA: '656c83821922ea820658b0233d5e7a21fe348aa0'
   LEGACY_TEST_CHATBOT_TREE: fb63e72633ba55d359346f2ed4aae2cad2e35e75
   MODERATION_ARTIFACT: tryfun-spring-boot-starter-moderation
@@ -1340,7 +1340,7 @@ jobs:
             for blob in relay-config.json relay-layer.tar.gz; do
               blob_hash=$(sha256sum <"$blob")
               blob_digest="sha256:${blob_hash%% *}"
-              if uploaded=$(timeout --kill-after=5s 60s regctl blob put "$repository" \
+              if uploaded=$(timeout --kill-after=5s 180s regctl blob put "$repository" \
                    --digest "$blob_digest" <"$blob" 2>relay-copy.err); then
                 [[ "$uploaded" == "$blob_digest" ]]
               else
