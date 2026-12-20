@@ -9,6 +9,7 @@ on:
         type: choice
         options:
           - auth
+          - mission
           - smoke-first
           - smoke-rest
           - full
@@ -34,20 +35,22 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.event.repository.fork == false &&
       (inputs.phase == 'auth' ||
-        ((inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest' ||
+        ((inputs.phase == 'mission' || inputs.phase == 'smoke-first' || inputs.phase == 'smoke-rest' ||
           inputs.phase == 'full' || inputs.phase == 'recover' || inputs.phase == 'reprobe' ||
           inputs.phase == 'fast-first' || inputs.phase == 'fast-rest' || inputs.phase == 'fast-recover') &&
           github.actor == 'LincolnTryJoy' &&
           github.triggering_actor == 'LincolnTryJoy' &&
           github.run_attempt == '1'))
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.phase == 'full' && 350 || inputs.phase == 'auth' && 5 || 25 }}
+    timeout-minutes: ${{ inputs.phase == 'full' && 350 || inputs.phase == 'auth' && 5 || inputs.phase == 'mission' && 10 || 25 }}
     environment: chat-budget-test
     concurrency:
       group: chat-budget-test-gate
       cancel-in-progress: false
     env:
       PHASE: ${{ inputs.phase }}
+      MISSION_CHATBOT_SHA: 'a54605e47d61a49f1715944b0ab7dd72b166ce01'
+      MISSION_CHATBOT_TREE: '98fdb8d362b5d139a5962654b67e17093b075c86'
       REPROBE_CHATBOT_SHA: b55ceca381858e866fb8f6dd2cab636166199998
       REPROBE_CHATBOT_TREE: 74b75c339bd2822260fcf871b5417cf9eac589dd
       FAST_CHATBOT_SHA: 'bc38754ad4aee355219a4e2ef643c526debe228f'
@@ -72,6 +75,14 @@ jobs:
           fi
           case "$PHASE" in
             auth) exit 0 ;;
+            mission)
+              if [[ ! "$MISSION_CHATBOT_SHA" =~ ^[0-9a-f]{40}$ ||
+                    ! "$MISSION_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+                echo MISSION_PIN_MISSING_OR_INVALID
+                exit 1
+              fi
+              exit 0
+              ;;
             smoke-first|smoke-rest|full|recover) ;;
             reprobe)
               if [[ ! "$REPROBE_CHATBOT_SHA" =~ ^[0-9a-f]{40}$ ||
@@ -218,6 +229,10 @@ jobs:
               chatbot_sha=10c88f098fda19f9ac32c40a49693e5db6d5d7e5
               chatbot_tree=d17ed12ad80aee3f4e6b5482eeecca711716d3c6
               ;;
+            mission)
+              chatbot_sha="$MISSION_CHATBOT_SHA"
+              chatbot_tree="$MISSION_CHATBOT_TREE"
+              ;;
             reprobe) chatbot_sha="$REPROBE_CHATBOT_SHA" ;;
             fast-first|fast-rest|fast-recover)
               chatbot_sha="$FAST_CHATBOT_SHA"
@@ -252,7 +267,7 @@ jobs:
           fetch_commit tryfun-chatbot "$chatbot_sha" chatbot.git >/dev/null 2>&1 ||
             fail CHATBOT_FETCH_FAILED
           case "$PHASE" in
-            smoke-first|smoke-rest|full|recover|fast-first|fast-rest|fast-recover)
+            mission|smoke-first|smoke-rest|full|recover|fast-first|fast-rest|fast-recover)
               actual_tree=$(git --git-dir=chatbot.git rev-parse --verify 'FETCH_HEAD^{tree}' 2>/dev/null) ||
                 fail CHATBOT_TREE_MISMATCH
               [[ "$actual_tree" == "$chatbot_tree" ]] || fail CHATBOT_TREE_MISMATCH
@@ -284,6 +299,10 @@ jobs:
                 fail FAST_FILE_FAILED
               ;;
           esac
+          if [[ "$PHASE" == mission ]]; then
+            (git --git-dir=chatbot.git show "$chatbot_sha:tools/chat-budget/mission_smoke.py" \
+              >mission_smoke.py) 2>/dev/null || fail MISSION_FILE_FAILED
+          fi
           (git --git-dir=parent.git show "$parent_sha:tools/test-api/request_headers.py" \
             >parent/tools/test-api/request_headers.py) 2>/dev/null || fail PARENT_FILE_FAILED
           rm -rf -- chatbot.git parent.git 2>/dev/null || fail SOURCE_CLEANUP_FAILED
@@ -321,6 +340,10 @@ jobs:
             auth)
               script=verify.py
               limit=90s
+              ;;
+            mission)
+              script=mission_smoke.py
+              limit=8m
               ;;
             smoke-first|smoke-rest)
               if [[ -z "$CHAT_SMOKE_APPROVAL" ]]; then
@@ -368,7 +391,12 @@ jobs:
           import sys
 
           with open("gate.stdout", "rb") as output:
-              result = output.read(17)
+              result = output.read(80 if os.environ["PHASE"] == "mission" else 17)
+          if os.environ["PHASE"] == "mission":
+              if re.fullmatch(rb"MISSION_RESULT [0-9]{1,3} [0-4]\n?", result) is None:
+                  sys.exit(1)
+              print(result.decode("ascii").rstrip("\n"))
+              sys.exit(0)
           fast = os.environ["PHASE"] in ("fast-first", "fast-rest", "fast-recover")
           pattern = rb"FAST_RESULT [0-9]{1,3}\n?" if fast else rb"GATE_RESULT [0-9]{1,3}\n?"
           if re.fullmatch(pattern, result) is None:
@@ -383,6 +411,10 @@ jobs:
 
           [[ "$status" == 0 ]] || exit 1
           case "$PHASE" in
+            mission)
+              [[ "$result" == 'MISSION_RESULT 0 4' ]] || exit 1
+              echo MISSION_APP_GATE_PASSED
+              ;;
             fast-first|fast-rest|fast-recover)
               if [[ "$result" != 'FAST_RESULT 0' ]]; then
                 echo AUTH_SUCCESS_CODE_MISMATCH
