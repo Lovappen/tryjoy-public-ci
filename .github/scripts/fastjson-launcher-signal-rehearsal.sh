@@ -112,11 +112,31 @@ read_marker() {
     [[ -f "$work/$kind" && ! -L "$work/$kind" && $(wc -c <"$work/$kind") -le 12 ]]
 }
 
+read_jvm_output() {
+  local details=$1 archive="$work/jvm-output.tar"
+  timeout --kill-after=1s 5s docker cp "$container:$marker.output" - |
+    head -c 262144 >"$archive" || return 1
+  timeout --kill-after=1s 5s python3 - "$archive" "$details" "${marker##*/}.output" <<'PYTHON'
+import sys
+import tarfile
+from pathlib import Path
+
+saved, output, expected = sys.argv[1:]
+with tarfile.open(saved, "r:") as archive:
+    entries = archive.getmembers()
+    if (len(entries) != 1 or not entries[0].isfile() or entries[0].sparse
+            or entries[0].name not in (expected, "./" + expected) or entries[0].size > 131072):
+        raise ValueError("Unexpected fixture output")
+    with archive.extractfile(entries[0]) as stream:
+        Path(output).write_bytes(stream.read())
+PYTHON
+}
+
 report_jvm_start_failure() {
   local details="$work/jvm-startup-private" category=UNCLASSIFIED state
   state=$(timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
     jq -ce '{running: .Running, exit: .ExitCode, oom: .OOMKilled}') || state=null
-  if timeout --kill-after=1s 5s docker logs --tail 80 "$container" >"$details" 2>&1; then
+  if read_jvm_output "$details"; then
     if grep -Fq 'JVM_FIXTURE_INVALID JAVA_VERSION' "$details"; then
       category=JAVA_VERSION
     elif grep -Fq 'JVM_FIXTURE_INVALID PID' "$details"; then
@@ -139,7 +159,7 @@ report_jvm_start_failure() {
   else
     category=LOG_UNAVAILABLE
   fi
-  rm -f -- "$details"
+  rm -f -- "$details" "$work/jvm-output.tar"
   printf 'STATUS: JVM fixture startup failed category=%s state=%s\n' "$category" "$state" >&3
 }
 
@@ -175,15 +195,12 @@ rehearse() {
   local label=$1 pid state signal_observed=false
   shift
   local memory=256m pids=64
-  local -a logging=(--log-driver none)
   if [[ "$label" == jvm-remedy ]]; then
     memory=4g
     pids=128
-    # Read only on a failure, classify in private, and remove with the container.
-    logging=(--log-driver local --log-opt max-size=128k --log-opt max-file=1)
   fi
   local -a limits=(--network none --memory "$memory" --memory-swap "$memory" --cpus 1 --pids-limit "$pids"
-    --cap-drop ALL --security-opt no-new-privileges "${logging[@]}" --restart no
+    --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no
     --env "SERVICE_CODE=$module" --env "SERVICE_VERSION=$version"
     --env ENV=release --env SPRING_PROFILES_ACTIVE=release)
   if [[ "$label" == jvm-remedy ]]; then
@@ -353,5 +370,9 @@ JAVA
   timeout --kill-after=2s 30s javac --release 8 -d "$work/classes" "$work/ShutdownHook.java"
   timeout --kill-after=2s 20s jar cfe "$work/shutdown-hook.jar" ShutdownHook -C "$work/classes" .
   chmod 0444 "$work/shutdown-hook.jar"
-  rehearse jvm-remedy "$candidate_ref" 'exec /home/springboot/init.sh start'
+  # Keep the JVM on the exec chain. The private collector caps storage and drains excess output.
+  rehearse jvm-remedy "$candidate_ref" '
+    exec > >(umask 077; { head -c 131072; cat >/dev/null; } >"$FIXTURE_MARKER.output") 2>&1
+    exec /home/springboot/init.sh start
+  '
 fi
