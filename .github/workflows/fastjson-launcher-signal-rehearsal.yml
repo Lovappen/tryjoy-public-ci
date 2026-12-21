@@ -5,7 +5,7 @@ on:
       service:
         type: choice
         required: true
-        options: [app, game, activity, prod-chatbot]
+        options: [app, game, activity, prod-chatbot, prod-chatbot-rev87]
       base_digest:
         type: string
         required: true

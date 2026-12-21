@@ -25,6 +25,11 @@ case "$scope" in
     tag="$repo:prod-launcher-exec-$GITHUB_RUN_ID"
     source_tag="$repo:prod-fastjson-candidate-1.2.84-50729233514"
     ;;
+  prod-rev87-candidate)
+    approved=187cabdab9c5d85c9dd5ce7190ebdcbacd90ca9badb4d37ac8fc04ce012b0a31
+    tag="$repo:prod-launcher-exec-$GITHUB_RUN_ID"
+    source_tag="$repo:prod-fastjson-candidate-1.2.84-50744803658"
+    ;;
   *) exit 1 ;;
 esac
 printf '%s' "$base_digest" | sha256sum | awk '{print $1}' | grep -Fxq "$approved"
@@ -54,7 +59,7 @@ stage=login
 printf '%s\n' "$REGISTRY_TOKEN" |
   timeout --kill-after=2s 45s env -u REGISTRY_TOKEN docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
 unset REGISTRY_TOKEN
-if [[ "$publish" == true || "$scope" == prod-candidate ]]; then
+if [[ "$publish" == true || "$scope" != test ]]; then
   stage=manifest-client
   curl --disable --fail --silent --show-error --location --max-redirs 2 \
     --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
@@ -63,7 +68,7 @@ if [[ "$publish" == true || "$scope" == prod-candidate ]]; then
     sha256sum --check --status
   chmod 0500 "$work/regctl"
 fi
-if [[ "$scope" == prod-candidate ]]; then
+if [[ "$scope" != test ]]; then
   stage=approved-prod-candidate-provenance
   timeout --kill-after=2s 60s "$work/regctl" manifest get "$source_tag" --format raw-body >"$work/source-manifest.json"
   printf '%s  %s\n' "${base_digest#sha256:}" "$work/source-manifest.json" | sha256sum --check --status
@@ -93,7 +98,7 @@ stage=application-byte-verification
 file_digest() {
   timeout --kill-after=2s 90s docker cp "$1:$2" - | tar -xO | sha256sum | awk '{print $1}'
 }
-if [[ "$scope" == prod-candidate ]]; then
+if [[ "$scope" != test ]]; then
   timeout --kill-after=2s 90s docker cp "$base_container:$jar" "$work/base.jar"
   [[ -f "$work/base.jar" && ! -L "$work/base.jar" ]]
   base_jar_hash=$(sha256sum <"$work/base.jar" | awk '{print $1}')

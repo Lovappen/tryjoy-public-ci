@@ -9,6 +9,7 @@ on:
         options:
           - test
           - prod-candidate
+          - prod-rev87-candidate
       base_digest:
         description: Approved immutable Chatbot base image digest
         type: string
