@@ -1,4 +1,4 @@
-name: Isolated Redis 6.2 upgrade rehearsal
+name: Isolated Redis upgrade to 6.2.24 rehearsal
 
 on:
   workflow_dispatch:
@@ -16,6 +16,10 @@ jobs:
       github.actor == 'LincolnTryJoy' &&
       github.triggering_actor == 'LincolnTryJoy' &&
       github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline: ['5.0.3', '6.2.11', '6.2.19']
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -26,4 +30,5 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           RUN_DEBUG: ${{ runner.debug }}
-        run: bash .github/scripts/isolated-redis-upgrade.sh
+          BASELINE_VERSION: ${{ matrix.baseline }}
+        run: bash .github/scripts/isolated-redis-upgrade.sh "$BASELINE_VERSION"
