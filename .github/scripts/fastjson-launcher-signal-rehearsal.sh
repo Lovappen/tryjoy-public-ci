@@ -133,11 +133,14 @@ PYTHON
 }
 
 report_jvm_start_failure() {
+  local label=$1
   local details="$work/jvm-startup-private" category=UNCLASSIFIED state
   state=$(timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
     jq -ce '{running: .Running, exit: .ExitCode, oom: .OOMKilled}') || state=null
   if read_jvm_output "$details"; then
-    if grep -Fq 'JVM_FIXTURE_INVALID JAVA_VERSION' "$details"; then
+    if [[ ! -s "$details" ]]; then
+      category=NO_OUTPUT
+    elif grep -Fq 'JVM_FIXTURE_INVALID JAVA_VERSION' "$details"; then
       category=JAVA_VERSION
     elif grep -Fq 'JVM_FIXTURE_INVALID PID' "$details"; then
       category=PID
@@ -146,6 +149,8 @@ report_jvm_start_failure() {
     elif grep -Fq 'JVM_FIXTURE_INVALID FIXTURE_IO' "$details"; then
       category=FIXTURE_IO
     elif grep -Eiq 'agent library failed|processing of -javaagent failed|premain|java\.lang\.instrument' "$details"; then
+      category=AGENT
+    elif grep -Eiq 'Error opening zip file or JAR manifest missing.*skywalking' "$details"; then
       category=AGENT
     elif grep -Eiq 'java\.rmi|ExportException|address already in use' "$details"; then
       category=LISTENER
@@ -160,7 +165,7 @@ report_jvm_start_failure() {
     category=LOG_UNAVAILABLE
   fi
   rm -f -- "$details" "$work/jvm-output.tar"
-  printf 'STATUS: JVM fixture startup failed category=%s state=%s\n' "$category" "$state" >&3
+  printf 'STATUS: %s startup failed category=%s state=%s\n' "$label" "$category" "$state" >&3
 }
 
 start_jvm_container() {
@@ -194,8 +199,9 @@ start_jvm_container() {
 rehearse() {
   local label=$1 pid state signal_observed=false
   shift
-  local memory=256m pids=64
-  if [[ "$label" == jvm-remedy ]]; then
+  local memory=256m pids=64 jvm=false
+  if [[ "$label" == jvm-control || "$label" == jvm-remedy ]]; then
+    jvm=true
     memory=4g
     pids=128
   fi
@@ -203,8 +209,8 @@ rehearse() {
     --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no
     --env "SERVICE_CODE=$module" --env "SERVICE_VERSION=$version"
     --env ENV=release --env SPRING_PROFILES_ACTIVE=release)
-  if [[ "$label" == jvm-remedy ]]; then
-    limits+=(--env "FIXTURE_MARKER=$marker"
+  if [[ "$jvm" == true ]]; then
+    limits+=(--env "FIXTURE_MARKER=$marker" --env "FIXTURE_JAR=$jar"
       --mount "type=bind,src=$work/shutdown-hook.jar,dst=$jar,readonly")
   else
     limits+=(--mount "type=bind,src=$work/java,dst=$java,readonly")
@@ -223,7 +229,7 @@ rehearse() {
     fi
   fi
   stage="$label-start"
-  if [[ "$label" == jvm-remedy ]]; then
+  if [[ "$jvm" == true ]]; then
     start_jvm_container
   else
     timeout --kill-after=2s 20s docker start "$container"
@@ -233,8 +239,8 @@ rehearse() {
   while ! read_marker ready; do
     if [[ "$SECONDS" -ge "$deadline" ]] ||
        [[ "$(timeout --kill-after=1s 3s docker inspect --format '{{.State.Running}}' "$container")" != true ]]; then
-      if [[ "$label" == jvm-remedy ]]; then
-        report_jvm_start_failure
+      if [[ "$jvm" == true ]]; then
+        report_jvm_start_failure "$label"
       fi
       false
     fi
@@ -242,7 +248,7 @@ rehearse() {
   done
   pid=$(cat "$work/ready")
   [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-  if [[ "$label" == control || "$label" == remedy || "$label" == jvm-remedy ]]; then
+  if [[ "$label" == control || "$label" == remedy || "$jvm" == true ]]; then
     [[ "$pid" == 1 ]]
   fi
 
@@ -269,16 +275,16 @@ rehearse() {
     timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
       jq -e '.OOMKilled == false and .Error == "" and .Running == false and .ExitCode == 0'
     printf 'RESULT: remedy TERM_RECEIVED_AS_PID1_AND_EXITED\n' >&3
-  elif [[ "$label" == jvm-remedy ]]; then
+  elif [[ "$jvm" == true ]]; then
     [[ "$signal_observed" == true ]]
-    stage=jvm-remedy-exit
+    stage="$label-exit"
     local exit_code
     exit_code=$(timeout --kill-after=2s 10s docker wait "$container")
     [[ "$exit_code" == 0 || "$exit_code" == 143 ]]
     timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
       jq -e --argjson code "$exit_code" \
         '.OOMKilled == false and .Error == "" and .Running == false and .ExitCode == $code'
-    printf 'RESULT: real JVM PID1 shutdown hook and timely exit\n' >&3
+    printf 'RESULT: %s real JVM PID1 shutdown hook and timely exit\n' "$label" >&3
   elif [[ "$signal_observed" == true ]]; then
     printf 'RESULT: %s TERM_RECEIVED\n' "$label" >&3
   elif [[ "$(jq -r .Running <<<"$state")" == true ]]; then
@@ -370,9 +376,13 @@ JAVA
   timeout --kill-after=2s 30s javac --release 8 -d "$work/classes" "$work/ShutdownHook.java"
   timeout --kill-after=2s 20s jar cfe "$work/shutdown-hook.jar" ShutdownHook -C "$work/classes" .
   chmod 0444 "$work/shutdown-hook.jar"
-  # Keep the JVM on the exec chain. The private collector caps storage and drains excess output.
-  rehearse jvm-remedy "$candidate_ref" '
-    exec > >(umask 077; { head -c 131072; cat >/dev/null; } >"$FIXTURE_MARKER.output") 2>&1
-    exec /home/springboot/init.sh start
-  '
+  # Capture stdout/stderr synchronously so immediate JVM errors survive container exit.
+  # These synthetic probes have no business traffic and cap their file writes at 128 KiB.
+  capture='ulimit -f 128
+    umask 077
+    exec >"$FIXTURE_MARKER.output" 2>&1'
+  rehearse jvm-control "$candidate_ref" "$capture
+    exec /usr/local/openjdk-8/bin/java -Xms32m -Xmx128m -jar \"\$FIXTURE_JAR\""
+  rehearse jvm-remedy "$candidate_ref" "$capture
+    exec /home/springboot/init.sh start"
 fi
