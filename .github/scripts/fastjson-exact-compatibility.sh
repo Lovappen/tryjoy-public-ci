@@ -29,6 +29,13 @@ case "$SERVICE" in
     fixture_service=chatbot
     module=tryfun-chatbot-server
     ;;
+  prod-admin)
+    approved=0fab5e879f77c1ba65604d08fcc1731697aee13b5a3807ec7c864ff1be880121
+    repository_service=admin
+    fixture_service=admin
+    module=tryfun-admin-server
+    version=1.17.0-SNAPSHOT
+    ;;
   admin)
     approved=837a39834d0366b02aeb7901350687f13e89c9bf21588ef7aa9eb12f17d1dcba
     module=tryfun-admin-server
