@@ -42,6 +42,32 @@ def copy_entry(source, result, entry, metadata, replacement):
             output.write(replacement)
 
 
+def fastjson2_coordinate(library, filename):
+    properties_path = "META-INF/maven/com.alibaba.fastjson2/fastjson2/pom.properties"
+    records = [entry for entry in library.infolist() if entry.filename == properties_path]
+    if not records:
+        if re.fullmatch(r"BOOT-INF/lib/fastjson2-[0-9][^/]*\.jar", filename):
+            return "UNRESOLVED"
+        return None
+    if len(records) != 1 or not 0 < records[0].file_size <= 16384:
+        return "UNRESOLVED"
+    properties = set(library.read(records[0]).splitlines())
+    if not {b"groupId=com.alibaba.fastjson2", b"artifactId=fastjson2"} <= properties:
+        return "UNRESOLVED"
+    versions = [line for line in properties if line.startswith(b"version=")]
+    if len(versions) != 1:
+        return "UNRESOLVED"
+    version = re.fullmatch(rb"version=(\d{1,3})\.(\d{1,3})\.(\d{1,3})", versions[0])
+    if not version:
+        return "UNRESOLVED"
+    release = tuple(map(int, version.groups()))
+    if release <= (2, 0, 62):
+        return "AT_OR_BELOW_2_0_62"
+    if release < (2, 0, 65):
+        return "BELOW_2_0_65"
+    return "AT_OR_ABOVE_2_0_65"
+
+
 def patch_jar():
     patched_name = "BOOT-INF/lib/fastjson-1.2.84.jar"
     new_content = Path("fastjson.jar").read_bytes()
@@ -68,11 +94,21 @@ def patch_jar():
         require(source.getinfo(original).compress_type == ZIP_STORED, "Compressed nested dependency")
         require("BOOT-INF/classes/" + class_path not in names and class_path not in names,
                 "Duplicate Fastjson class in the application JAR")
+        inventory = set()
+        inventory_enabled = os.environ.get("FASTJSON2_INVENTORY") == "true"
         for name in names:
             if name.startswith("BOOT-INF/lib/") and name.endswith(".jar") and name != original:
                 with source.open(name) as nested, ZipFile(nested) as library:
                     require(not any(entry == class_path or entry.endswith("/" + class_path)
                                     for entry in library.namelist()), "Duplicate nested Fastjson class")
+                    if inventory_enabled:
+                        result = fastjson2_coordinate(library, name)
+                        if result:
+                            inventory.add(result)
+        if inventory_enabled:
+            with os.fdopen(3, "w", closefd=False) as diagnostic:
+                print("STATUS: Fastjson2 nested Maven inventory " + ",".join(sorted(inventory or {"NONE"})),
+                      file=diagnostic)
         changes = {original: new_content}
         for name in ("BOOT-INF/classpath.idx", "BOOT-INF/layers.idx"):
             if name in names:
