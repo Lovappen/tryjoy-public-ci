@@ -1,0 +1,21 @@
+name: Mobile workflow contract
+
+on:
+  push:
+    paths:
+      - '.github/workflows/mobile-*.yml'
+      - 'scripts/mobile/**'
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'Lovappen/tryjoy-public-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify mobile policy with synthetic inputs
+        run: bash scripts/mobile/contract-test.sh
