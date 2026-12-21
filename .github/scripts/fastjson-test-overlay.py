@@ -15,6 +15,9 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 
+FASTJSON2_CLASS = "com/alibaba/fastjson2/JSON.class"
+
+
 class VerificationFailure(ValueError):
     pass
 
@@ -42,11 +45,13 @@ def copy_entry(source, result, entry, metadata, replacement):
             output.write(replacement)
 
 
-def fastjson2_coordinate(library, filename):
+def fastjson2_inventory_status(library, filename):
     properties_path = "META-INF/maven/com.alibaba.fastjson2/fastjson2/pom.properties"
     records = [entry for entry in library.infolist() if entry.filename == properties_path]
     if not records:
-        if re.fullmatch(r"BOOT-INF/lib/fastjson2-[0-9][^/]*\.jar", filename):
+        if (re.fullmatch(r"BOOT-INF/lib/fastjson2-[0-9][^/]*\.jar", filename)
+                or any(name == FASTJSON2_CLASS or name.endswith("/" + FASTJSON2_CLASS)
+                       for name in library.namelist())):
             return "UNRESOLVED"
         return None
     if len(records) != 1 or not 0 < records[0].file_size <= 16384:
@@ -95,20 +100,19 @@ def patch_jar():
         require("BOOT-INF/classes/" + class_path not in names and class_path not in names,
                 "Duplicate Fastjson class in the application JAR")
         inventory = set()
-        inventory_enabled = os.environ.get("FASTJSON2_INVENTORY") == "true"
+        if FASTJSON2_CLASS in names or "BOOT-INF/classes/" + FASTJSON2_CLASS in names:
+            inventory.add("UNRESOLVED")
         for name in names:
             if name.startswith("BOOT-INF/lib/") and name.endswith(".jar") and name != original:
                 with source.open(name) as nested, ZipFile(nested) as library:
                     require(not any(entry == class_path or entry.endswith("/" + class_path)
                                     for entry in library.namelist()), "Duplicate nested Fastjson class")
-                    if inventory_enabled:
-                        result = fastjson2_coordinate(library, name)
-                        if result:
-                            inventory.add(result)
-        if inventory_enabled:
-            with os.fdopen(3, "w", closefd=False) as diagnostic:
-                print("STATUS: Fastjson2 nested Maven inventory " + ",".join(sorted(inventory or {"NONE"})),
-                      file=diagnostic)
+                    result = fastjson2_inventory_status(library, name)
+                    if result:
+                        inventory.add(result)
+        with os.fdopen(3, "w", closefd=False) as diagnostic:
+            print("STATUS: Fastjson2 application JAR inventory " + ",".join(sorted(inventory or {"NONE"})),
+                  file=diagnostic)
         changes = {original: new_content}
         for name in ("BOOT-INF/classpath.idx", "BOOT-INF/layers.idx"):
             if name in names:
