@@ -219,28 +219,8 @@ if [[ "$verify_chatbot_exec" == true ]]; then
            .Entrypoint == ["/bin/bash", "-c"] and .Cmd == ["/home/springboot/init.sh start"]'
 
   stage=remedy-source-rewrite
-  python3 - "$work/candidate-init" "$work/exec-init" <<'PYTHON'
-import hashlib
-import re
-import sys
-from pathlib import Path
-
-source, output = map(Path, sys.argv[1:])
-original = source.read_bytes()
-expected = "b6b1803c9fc625172131b60654d813d7f4f4a0769f82622a281a9790a7048297"
-if hashlib.sha256(original).hexdigest() != expected:
-    raise ValueError("Unexpected launcher checksum")
-handoffs = list(re.finditer(rb"(?m)^[ \t]*(\$LAUNCH_SCRIPT)[ \t]*\r?$", original))
-if len(handoffs) != 1:
-    raise ValueError("Unexpected launcher handoff")
-handoff = handoffs[0]
-if not re.match(rb"\n(?:[ \t]*\r?\n)*[ \t]*return[ \t]+0;?[ \t]*(?:\r?\n|$)",
-                original[handoff.end():]):
-    raise ValueError("Unexpected code after launcher handoff")
-position = handoff.start(1)
-# Keep the original variable expansion and change only the final process handoff.
-output.write_bytes(original[:position] + b"exec " + original[position:])
-PYTHON
+  python3 "$GITHUB_WORKSPACE/.github/scripts/chatbot-launcher-exec.py" \
+    rewrite "$work/candidate-init" "$work/exec-init"
   chmod 0555 "$work/exec-init"
   stage=remedy-syntax
   bash -n "$work/exec-init"
