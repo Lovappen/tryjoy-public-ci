@@ -3,6 +3,7 @@ set +x
 set -euo pipefail
 umask 077
 
+verify_script="$(cd "$(dirname "$0")" && pwd)/verify-package.sh"
 work="$RUNNER_TEMP/mobile-ci"
 cd "$work/source"
 export PATH="$HOME/.pub-cache/bin:$PATH"
@@ -40,3 +41,5 @@ case "$PLATFORM" in
     ;;
   *) exit 1 ;;
 esac
+
+bash "$verify_script"
