@@ -1,0 +1,121 @@
+name: Gateway upstream switch isolation
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: gateway-upstream-switch
+
+jobs:
+  fixture:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      IMAGE_REFERENCE_SHA256: e48a268dfdc25bda774eeb1877822e0020346ec2413b4c69bb36334d8688f544
+      FIXTURE_SHA: 60b7e20c4d19f5d642cbedf9918c603bbcf100ad
+      FIXTURE_TREE: d977072a84d020c489d28550db6f170768ddbf2c
+      FIXTURE_PARENT: e056b59fb3334d3c67273ceec458b7e6a9ebd04a
+      PROD_SOURCE_SHA: 9e9384e0ff3252f7983192a42dddd2aa1ad708c8
+    steps:
+      - name: Export the pinned fixture
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          exec 3>&1 4>&2
+          trap 'echo "FAIL: pinned fixture export" >&4' ERR
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted &&
+             -z "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" &&
+             -n "$SOURCE_TOKEN" &&
+             "$FIXTURE_SHA" =~ ^[0-9a-f]{40}$ &&
+             "$FIXTURE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          work="$RUNNER_TEMP/gateway-upstream-switch"
+          mkdir "$work"
+          source="$(mktemp -d "$work/source.XXXXXX")"
+          trap 'rm -rf -- "$source"' EXIT
+          {
+            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
+            unset SOURCE_TOKEN
+            printf '::add-mask::%s\n' "$auth" >&3
+            git -C "$source" init -q
+            git -C "$source" -c credential.helper= -c http.followRedirects=false \
+              -c http.extraHeader="Authorization: Basic $auth" \
+              fetch -q --depth=2 --no-tags https://github.com/Lovappen/tryfun-gateway.git "$FIXTURE_SHA"
+            unset auth
+            [[ "$(git -C "$source" rev-parse FETCH_HEAD)" == "$FIXTURE_SHA" &&
+               "$(git -C "$source" rev-parse 'FETCH_HEAD^{tree}')" == "$FIXTURE_TREE" &&
+               "$(git -C "$source" cat-file commit FETCH_HEAD | sed -n '/^$/q;s/^parent //p')" == "$FIXTURE_PARENT" &&
+               "$(git -C "$source" cat-file commit "$FIXTURE_PARENT" | sed -n '/^$/q;s/^parent //p')" == "$PROD_SOURCE_SHA" ]]
+            for file in fixture.sh GatewaySwitchFixture.java; do
+              git -C "$source" show "FETCH_HEAD:ops/chatbot-gateway-switch/$file" >"$work/$file"
+              test -s "$work/$file"
+            done
+            exact_image=$(sed -n "s/^readonly expected_image='\([^']*\)'$/\1/p" "$work/fixture.sh")
+            [[ "$exact_image" =~ ^ccr\.ccs\.tencentyun\.com/[a-z0-9/_-]+@sha256:[0-9a-f]{64}$ ]]
+            read -r reference_hash _ < <(printf '%s' "$exact_image" | sha256sum)
+            [[ "$reference_hash" == "$IMAGE_REFERENCE_SHA256" ]]
+            printf '%s\n' "$exact_image" >"$work/image"
+          } >/dev/null 2>&1
+          echo 'PASS: pinned fixture export'
+
+      - name: Pull and verify the exact Gateway image
+        env:
+          REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          exec 4>&2
+          trap 'echo "FAIL: exact Gateway image" >&4' ERR
+          [[ "$REGISTRY" == ccr.ccs.tencentyun.com && -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+          read -r exact_image <"$RUNNER_TEMP/gateway-upstream-switch/image"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/gateway-switch-registry.XXXXXX")"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          {
+            printf '%s\n' "$REGISTRY_TOKEN" | env -u REGISTRY_TOKEN docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+            unset REGISTRY_TOKEN REGISTRY_USER
+            docker pull --platform linux/amd64 "$exact_image"
+            [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$exact_image")" == linux/amd64 ]]
+            docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$exact_image" |
+              grep -Fx -- "$exact_image"
+          } >/dev/null 2>&1
+          echo 'PASS: exact Gateway image'
+
+      - name: Run the isolated exact-image fixture
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/gateway-upstream-switch"
+          read -r exact_image <"$work/image"
+          mkdir "$work/home" "$work/tmp"
+          if ! timeout -k 10s 300s env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" \
+            JAVA_HOME="$JAVA_HOME_17_X64" LANG=C.UTF-8 GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$work/tmp" \
+            bash "$work/fixture.sh" "$exact_image" "$work/GatewaySwitchFixture.java" \
+            >"$work/fixture.stdout" 2>"$work/fixture.stderr"; then
+            if grep -Exq 'GATEWAY_SWITCH FAILED (extract|compile|compile-linkage|runtime-(startup|bootstrap|routes|warmup|forward-chat|backward-chat|forward-internal|backward-internal|close)|result)' "$work/fixture.stderr"; then
+              grep -Ex 'GATEWAY_SWITCH FAILED (extract|compile|compile-linkage|runtime-(startup|bootstrap|routes|warmup|forward-chat|backward-chat|forward-internal|backward-internal|close)|result)' "$work/fixture.stderr" >&2
+            else
+              echo 'FAIL: isolated Gateway fixture' >&2
+            fi
+            exit 1
+          fi
+          if ! printf 'GATEWAY_SWITCH PASS 4\n' | cmp -s - "$work/fixture.stdout"; then
+            echo 'FAIL: isolated Gateway fixture result' >&2
+            exit 1
+          fi
+          echo 'GATEWAY_SWITCH PASS 4'
+
+      - name: Clean ephemeral fixture files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/gateway-upstream-switch"
