@@ -1,13 +1,20 @@
-name: Chatbot TEST launcher candidate
+name: Chatbot launcher candidate
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: Verify the TEST image or the approved Fastjson PROD candidate
+        type: choice
+        default: test
+        options:
+          - test
+          - prod-candidate
       base_digest:
-        description: Approved immutable TEST Chatbot image digest
+        description: Approved immutable Chatbot base image digest
         type: string
         required: true
       publish:
-        description: Publish the verified candidate under a new private TEST tag
+        description: Publish the verified candidate under a new private candidate tag
         type: boolean
         default: false
 
@@ -26,7 +33,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify the isolated TEST launcher candidate
+      - name: Verify the isolated launcher candidate
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           RUN_DEBUG: ${{ runner.debug }}
