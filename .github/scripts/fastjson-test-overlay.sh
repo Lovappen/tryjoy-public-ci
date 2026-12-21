@@ -12,7 +12,6 @@ BASE_DIGEST=$(jq -er '.inputs.base_digest | strings' "$GITHUB_EVENT_PATH")
 [[ "$BASE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
 repository_service="$SERVICE"
 version=1.18.0-SNAPSHOT
-inventory_fastjson2=false
 case "$SERVICE" in
   app) approved=4741ab1a2e25e6d35bd652557842115c0e302af89738140451e56e836ed34b9b; module=tryfun-app ;;
   game) approved=a2b4074b41478384439072758800f54e15cd5dfa472d0c7972e923ec6c407fa0; module=tryfun-game-server ;;
@@ -20,20 +19,17 @@ case "$SERVICE" in
   chatbot)
     approved=73f01acc7b74c8ed6c87ce6d1f853fb8c12cf2a01174c5531563b8e38e362f4c
     module=tryfun-chatbot-server
-    inventory_fastjson2=true
     ;;
   prod-chatbot)
     [[ "$scope" == prod-candidate ]]
     repository_service=chatbot
     module=tryfun-chatbot-server
-    inventory_fastjson2=true
     ;;
   admin)
     approved=837a39834d0366b02aeb7901350687f13e89c9bf21588ef7aa9eb12f17d1dcba
     module=tryfun-admin-server
     repository_service=app
     version=1.17.0-SNAPSHOT
-    inventory_fastjson2=true
     ;;
   *) exit 1 ;;
 esac
@@ -168,7 +164,7 @@ stage=official-fastjson-checksum
 printf '%s  fastjson.jar.part\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d | sha256sum --check --status
 mv -- fastjson.jar.part fastjson.jar
 stage=overlay-verification
-FASTJSON2_INVENTORY="$inventory_fastjson2" timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar" 3>&3
+timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar" 3>&3
 printf 'PASS: verified %s overlay from Fastjson 1.2.83 to 1.2.84\n' "$scope_label" >&3
 
 require_unused_tag() {
