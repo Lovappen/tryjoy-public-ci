@@ -58,7 +58,10 @@ case "$scope" in
       app) approved=2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4 ;;
       game) approved=4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec ;;
       activity) approved=60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f ;;
-      prod-chatbot) approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a ;;
+      prod-chatbot)
+        # Reviewed revision 87 artifact from production build 50737311327.
+        approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a$'\n'2df4ae0897b1d2115b5ffcb4cc102733bcde492f88e759a812215a1818089890
+        ;;
       prod-admin) approved=0fab5e879f77c1ba65604d08fcc1731697aee13b5a3807ec7c864ff1be880121 ;;
       *) false ;;
     esac

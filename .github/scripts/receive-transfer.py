@@ -20,11 +20,15 @@ import zipfile
 
 HOST = "ccr.ccs.tencentyun.com"
 PROD_CANDIDATE_BASE_HASHES = {
-    "meta-app": "2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4",
-    "meta-game": "4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec",
-    "meta-activity": "60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f",
-    "meta-chatbot": "7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a",
-    "meta-admin": "0fab5e879f77c1ba65604d08fcc1731697aee13b5a3807ec7c864ff1be880121",
+    "meta-app": ("2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4",),
+    "meta-game": ("4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec",),
+    "meta-activity": ("60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f",),
+    "meta-chatbot": (
+        "7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a",
+        # Reviewed revision 87 artifact from production build 50737311327.
+        "2df4ae0897b1d2115b5ffcb4cc102733bcde492f88e759a812215a1818089890",
+    ),
+    "meta-admin": ("0fab5e879f77c1ba65604d08fcc1731697aee13b5a3807ec7c864ff1be880121",),
 }
 BASE = "sha256:9755435e36208d67f4c2ffb931a36e73a41251ab21ff9da9d48d483ea9998299"
 REGCTL_SHA256 = "5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4"
@@ -554,8 +558,9 @@ def run(stage, args, config_path):
         namespace = HOST + "/tryjoy/"
         require(repo.startswith(namespace))
         service = repo[len(namespace):]
-        expected = PROD_CANDIDATE_BASE_HASHES.get(service)
-        require(expected and hmac.compare_digest(hashlib.sha256(base.encode("ascii")).hexdigest(), expected))
+        expected = PROD_CANDIDATE_BASE_HASHES.get(service, ())
+        actual = hashlib.sha256(base.encode("ascii")).hexdigest()
+        require(any(hmac.compare_digest(actual, pin) for pin in expected))
         tag = f"prod-fastjson-candidate-1.2.84-{run_id}"
     else:
         tag = ("hotfix-{}-{}-1" if app else "test-{}-{}").format(source_sha, run_id)
