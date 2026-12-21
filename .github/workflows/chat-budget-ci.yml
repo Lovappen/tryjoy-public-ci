@@ -37,6 +37,11 @@ on:
         type: boolean
         default: false
 
+      use_fastjson_baseline:
+        description: Compare against Fastjson 1.2.83 with the same compatibility tests
+        type: boolean
+        default: false
+
 permissions: {}
 
 env:
@@ -44,6 +49,7 @@ env:
   TEST_CHATBOT_TREE: '9c2b5f884b20759a8a590ed7774677b97e8c2b4f'
   LEGACY_TEST_CHATBOT_SHA: '656c83821922ea820658b0233d5e7a21fe348aa0'
   LEGACY_TEST_CHATBOT_TREE: fb63e72633ba55d359346f2ed4aae2cad2e35e75
+  FASTJSON_BASELINE_SHA256: '641a4d65ab32fbfdccd9c718e3f83ebc4caabdb5e4fe5b3d51527c5fe692631d'
   FASTJSON_SHA256: '31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d'
   MODERATION_ARTIFACT: tryfun-spring-boot-starter-moderation
   MODERATION_VERSION: '1.1.0-tms-once.1'
@@ -83,6 +89,7 @@ jobs:
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
           VERIFY_FASTJSON_COMPATIBILITY: ${{ inputs.verify_fastjson_compatibility }}
+          USE_FASTJSON_BASELINE: ${{ inputs.use_fastjson_baseline }}
           VERIFY_CANDIDATE_DEPENDENCY: ${{ inputs.verify_candidate_dependency }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
         run: |
@@ -109,6 +116,10 @@ jobs:
           if [[ "$PREPARE_RELAY" == true &&
                 ( "$GITHUB_ACTOR" != LincolnTryJoy || "$GITHUB_TRIGGERING_ACTOR" != LincolnTryJoy ) ]]; then
             echo 'FAIL: relay actor guard' >&2
+            exit 1
+          fi
+          if [[ "$USE_FASTJSON_BASELINE" == true && "$VERIFY_FASTJSON_COMPATIBILITY" != true ]]; then
+            echo 'FAIL: Fastjson baseline requires compatibility mode' >&2
             exit 1
           fi
           use_candidate="$VERIFY_CANDIDATE_DEPENDENCY"
@@ -177,6 +188,24 @@ jobs:
             chatbot_tree="$TEST_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
+          if [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
+            fetch_source tryfun-chatbot 6608c2160a84dc88ef9d067baba7079b16be4874 broker-fixture 987eb90002142ded5bca32c8c94d3aba4907b1f8
+            fixture_dir=tryfun-chatbot-server/src/test/java/com/tryfun/chatbot/chat/dify
+            install_fixture() {
+              local file="$1" checksum="$2"
+              local source="broker-fixture/$fixture_dir/$file" target="chatbot/$fixture_dir/$file"
+              if [[ ! -f "$source" || -L "$source" || ! -f "$target" || -L "$target" ]] ||
+                 ! printf '%s  %s\n' "$checksum" "$source" | sha256sum --check --status ||
+                 ! install -m 0600 -- "$source" "$target"; then
+                echo 'FAIL: pinned broker test fixture' >&2
+                exit 1
+              fi
+            }
+            install_fixture DifyRocketMqHandoffCompatibilityTest.java 4dd5878e6e71adb0f2bfd32bbeb5f2941503fdb2b1b42f72d93b52f47a75963d
+            install_fixture DifySseDrainCompatibilityTest.java 1ca579c6a522072ea26bd2856c1f957e93028624f101b8c320ae3fada33d6aea
+            rm -rf -- broker-fixture
+            echo 'PASS: pinned broker test fixture'
+          fi
           if [[ ( "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" || "$VERIFY_FASTJSON_COMPATIBILITY" == true ) ]] &&
              [[ -z "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
                          -name DifyRocketMqHandoffCompatibilityTest.java -print -quit)" ]]; then
@@ -206,6 +235,7 @@ jobs:
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
           VERIFY_FASTJSON_COMPATIBILITY: ${{ inputs.verify_fastjson_compatibility }}
+          USE_FASTJSON_BASELINE: ${{ inputs.use_fastjson_baseline }}
         run: |
           set -euo pipefail
           umask 077
@@ -307,6 +337,7 @@ jobs:
               "SQLException": 4,
               "OutOfMemoryError": 5,
               "TimeoutException": 6,
+              "ExecutionException": 15,
           }
           focused_types = {
               **exception_types,
@@ -381,7 +412,11 @@ jobs:
                           if remaining == 0:
                               break
                   for issue in (*failure_nodes, *error_nodes):
-                      for match in frame.finditer(issue.text or ""):
+                      trace = issue.text or ""
+                      if name == "DifyRocketMqHandoffCompatibilityTest":
+                          if "java.lang.IllegalStateException: chatbot derived listener requires a transaction-free entry" in trace:
+                              print("BROKER_FIXTURE_FAILURE 1")
+                      for match in frame.finditer(trace):
                           locations.add((classes[match[1]], int(match[2])))
                   if name in compat:
                       if not executed:
@@ -618,18 +653,20 @@ jobs:
           if [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
             # Pin the dependency in the runner's disposable POM, after the source commit and tree have been verified.
             python3 - <<'PYTHON'
+          import os
           from pathlib import Path
           from xml.etree import ElementTree as ET
 
+          version = "1.2.83" if os.environ["USE_FASTJSON_BASELINE"] == "true" else "1.2.84"
           pom = Path("chatbot/tryfun-chatbot-server/pom.xml")
           source = pom.read_text(encoding="utf-8")
           marker = "    <dependencies>\n"
           if source.count(marker) != 1:
               raise SystemExit("FAIL: Fastjson dependency insertion point")
-          dependency = """        <dependency>
+          dependency = f"""        <dependency>
                       <groupId>com.alibaba</groupId>
                       <artifactId>fastjson</artifactId>
-                      <version>1.2.84</version>
+                      <version>{version}</version>
                   </dependency>
           """
           updated = source.replace(marker, marker + dependency)
@@ -654,6 +691,9 @@ jobs:
           from pathlib import Path
 
           reports = Path("chatbot/tryfun-chatbot-server/target/surefire-reports")
+          baseline = os.environ["USE_FASTJSON_BASELINE"] == "true"
+          fastjson_version = "1.2.83" if baseline else "1.2.84"
+          fastjson_checksum = os.environ["FASTJSON_BASELINE_SHA256" if baseline else "FASTJSON_SHA256"]
           compat_test_count = int(sys.argv[1])
           cost = {name: code for code, name in enumerate(sys.argv[2].split(), start=35)}
           tests = sys.argv[3:]
@@ -685,8 +725,8 @@ jobs:
                   moderation = os.environ["MODERATION_ARTIFACT"]
                   version = os.environ["MODERATION_VERSION"]
                   dependencies = (
-                      ("fastjson", Path("m2/com/alibaba/fastjson/1.2.84/fastjson-1.2.84.jar"),
-                       os.environ["FASTJSON_SHA256"]),
+                      ("fastjson", Path(f"m2/com/alibaba/fastjson/{fastjson_version}/fastjson-{fastjson_version}.jar"),
+                       fastjson_checksum),
                       (moderation, Path(f"m2/com/tryfun/{moderation}/{version}/{moderation}-{version}.jar"),
                        Path("moderation-sha256").read_text().split()[0]),
                   )
@@ -741,7 +781,7 @@ jobs:
               for metric in metrics:
                   print(metric.decode("ascii"))
           if os.environ["VERIFY_FASTJSON_COMPATIBILITY"] == "true":
-              print("PASS: Fastjson 1.2.84 test classpath matches pinned SHA-256")
+              print(f"PASS: Fastjson {fastjson_version} test classpath matches pinned SHA-256")
           print(f"PASS: focused suites={len(tests)} cases={total_cases}")
           if compat_test_count:
               print(f"PASS: compatibility suites={compat_test_count} cases={compat_cases}")
