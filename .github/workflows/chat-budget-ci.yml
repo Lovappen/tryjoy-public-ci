@@ -55,6 +55,8 @@ env:
   MODERATION_VERSION: '1.1.0-tms-once.1'
   COMPAT_CHATBOT_SHA: '2ef81f98fba0d91c25dd685d56068dd16e52949b'
   COMPAT_CHATBOT_TREE: '985e66b9a1d0e29c5d6f0146c1ee08b545ab0aa4'
+  FASTJSON_MISSION_CHATBOT_SHA: 'b87a3e8090cc77582d421d805345ec0628017800'
+  FASTJSON_MISSION_CHATBOT_TREE: 'eb7d8177fc0b4962b16c275df873a7bfce305790'
 
 jobs:
   verify:
@@ -124,7 +126,8 @@ jobs:
           fi
           use_candidate="$VERIFY_CANDIDATE_DEPENDENCY"
           if [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
-            if [[ "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" || "$PUBLISH_TEST_IMAGE" != false ||
+            if [[ ( "$CHATBOT_SHA" != "$TEST_CHATBOT_SHA" && "$CHATBOT_SHA" != "$FASTJSON_MISSION_CHATBOT_SHA" ) ||
+                  "$PUBLISH_TEST_IMAGE" != false ||
                   "$MEASURE_TRANSFER" != false || "$PREPARE_RELAY" != false ||
                   "$VERIFY_COST_BOUNDARIES" != false ]]; then
               echo 'FAIL: Fastjson mode requires the pinned source and isolated compatibility tests' >&2
@@ -186,6 +189,12 @@ jobs:
               exit 1
             fi
             chatbot_tree="$TEST_CHATBOT_TREE"
+          elif [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true && "$CHATBOT_SHA" == "$FASTJSON_MISSION_CHATBOT_SHA" ]]; then
+            if [[ ! "$FASTJSON_MISSION_CHATBOT_TREE" =~ ^[0-9a-f]{40}$ || "$FASTJSON_MISSION_CHATBOT_TREE" =~ ^0{40}$ ]]; then
+              echo 'FAIL: pinned mission compatibility tree' >&2
+              exit 1
+            fi
+            chatbot_tree="$FASTJSON_MISSION_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
           if [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
@@ -547,7 +556,8 @@ jobs:
             tests=("${cost_tests[@]}" "${tests[@]}")
           fi
           compat_tests=()
-          if [[ ( "$VERIFY_COST_BOUNDARIES" == true || "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ) &&
+          if [[ ( "$VERIFY_COST_BOUNDARIES" == true || "$VERIFY_FASTJSON_COMPATIBILITY" == true ||
+                  "$CHATBOT_SHA" == "$TEST_CHATBOT_SHA" || "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" ) &&
                 "$PUBLISH_TEST_IMAGE" == false && "$MEASURE_TRANSFER" == false && "$PREPARE_RELAY" == false ]]; then
             compat_tests=(
               DifyMessageSseListenerTest
