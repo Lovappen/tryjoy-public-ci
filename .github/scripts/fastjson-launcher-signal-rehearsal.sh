@@ -11,6 +11,12 @@ candidate=$(jq -er '.inputs.candidate_digest | strings' "$GITHUB_EVENT_PATH")
 candidate_run=$(jq -er '.inputs.candidate_run | strings' "$GITHUB_EVENT_PATH")
 verify_chatbot_exec=$(jq -r '.inputs.verify_chatbot_exec // "false"' "$GITHUB_EVENT_PATH")
 [[ "$verify_chatbot_exec" == false || ( "$verify_chatbot_exec" == true && "$SERVICE" == prod-chatbot ) ]]
+agent_digest=$(jq -r '.inputs.chatbot_agent_digest // ""' "$GITHUB_EVENT_PATH")
+if [[ -n "$agent_digest" ]]; then
+  [[ "$SERVICE" == prod-chatbot && "$verify_chatbot_exec" == true && "$agent_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+  printf %s "$agent_digest" | sha256sum | awk '{print $1}' |
+    grep -Fxq 5614453ba872e22a3b3bab4c7a31f6031cdd5f186370fa4c9f6db12a401da0e7
+fi
 [[ "$base" =~ ^sha256:[0-9a-f]{64}$ && "$candidate" =~ ^sha256:[0-9a-f]{64}$ && "$base" != "$candidate" ]]
 [[ "$candidate_run" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ ]]
 repository_service="$SERVICE"
@@ -196,6 +202,61 @@ start_jvm_container() {
   return "$status"
 }
 
+prepare_jvm_agent() {
+  local ref="$REGISTRY/tryjoy/skywalking-java-agent@$agent_digest"
+  local archive="$work/chatbot-agent.tar"
+  stage=agent-image-pull
+  timeout --kill-after=5s 3m docker pull --platform linux/amd64 "$ref"
+  timeout --kill-after=2s 15s docker image inspect "$ref" |
+    jq -e --arg ref "$ref" 'length == 1 and (.[0].Os == "linux" and .[0].Architecture == "amd64")
+                          and (.[0].RepoDigests | index($ref) != null)'
+  stage=agent-files
+  container=$(timeout --kill-after=2s 30s docker create --pull never --network none --entrypoint /bin/sh "$ref" -c :)
+  timeout --kill-after=2s 60s docker cp "$container:/skywalking/agent/." - |
+    head -c 100663297 >"$archive"
+  [[ "$(stat -c '%s' "$archive")" -le 100663296 ]]
+  timeout --kill-after=2s 15s docker rm "$container"
+  container=
+  mkdir "$work/agent"
+  timeout --kill-after=2s 45s python3 - "$archive" "$work/agent" <<'PYTHON'
+import re
+import sys
+import tarfile
+from pathlib import Path, PurePosixPath
+
+source, destination = map(Path, sys.argv[1:])
+files = {}
+with tarfile.open(source, "r:") as archive:
+    payload_bytes = 0
+    for member in archive:
+        name = PurePosixPath(member.name)
+        if name.is_absolute() or ".." in name.parts or len(member.name) > 255:
+            raise ValueError("Unexpected agent path")
+        if not name.parts and member.isdir():
+            continue
+        if (not name.parts or name in files or len(files) >= 4096
+                or not all(re.fullmatch(r"[A-Za-z0-9._+()-]+", part) for part in name.parts)
+                or not (member.isdir() or member.isfile()) or member.sparse):
+            raise ValueError("Unexpected agent entry")
+        payload_bytes += member.size
+        if member.size > 64 * 1024**2 or payload_bytes > 96 * 1024**2:
+            raise ValueError("Unexpected agent size")
+        files[name] = member
+    jar = files.get(PurePosixPath("skywalking-agent.jar"))
+    if not jar or not jar.isfile() or jar.size == 0:
+        raise ValueError("Missing agent runtime")
+    archive.extractall(destination, members=files.values(), filter="data")
+# Owner-writable directories allow cleanup; the JVM sees a read-only bind.
+for path in destination.rglob("*"):
+    if path.is_dir():
+        path.chmod(0o755)
+    else:
+        path.chmod(0o555 if path.stat().st_mode & 0o111 else 0o444)
+destination.chmod(0o755)
+PYTHON
+  rm -- "$archive"
+}
+
 rehearse() {
   local label=$1 pid state signal_observed=false
   shift
@@ -217,6 +278,9 @@ rehearse() {
   fi
   if [[ "$label" == remedy || "$label" == jvm-remedy ]]; then
     limits+=(--mount "type=bind,src=$work/exec-init,dst=/home/springboot/init.sh,readonly")
+  fi
+  if [[ "$label" == jvm-remedy && -n "$agent_digest" ]]; then
+    limits+=(--mount "type=bind,src=$work/agent,dst=/home/skywalking-agent,readonly")
   fi
   stage="$label-create"
   container=$(timeout --kill-after=2s 30s docker create "${limits[@]}" "$@")
@@ -383,6 +447,9 @@ JAVA
     exec >"$FIXTURE_MARKER.output" 2>&1'
   rehearse jvm-control "$candidate_ref" "$capture
     exec /usr/local/openjdk-8/bin/java -Xms32m -Xmx128m -jar \"\$FIXTURE_JAR\""
+  if [[ -n "$agent_digest" ]]; then
+    prepare_jvm_agent
+  fi
   rehearse jvm-remedy "$candidate_ref" "$capture
     exec /home/springboot/init.sh start"
 fi

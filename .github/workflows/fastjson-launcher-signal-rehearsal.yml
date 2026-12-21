@@ -19,6 +19,10 @@ on:
         description: Also rehearse the opt-in Chatbot exec correction without publishing
         type: boolean
         default: false
+      chatbot_agent_digest:
+        description: Approved private Chatbot agent image digest for the optional JVM rehearsal
+        type: string
+        required: false
 
 permissions:
   contents: read
