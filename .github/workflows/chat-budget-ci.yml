@@ -35,8 +35,8 @@ on:
 permissions: {}
 
 env:
-  TEST_CHATBOT_SHA: 'eac5f883a17aa2053c7d3131afca80d3f86a226f'
-  TEST_CHATBOT_TREE: 'c7975b0070a9a80bbe85cffa429979ee9284265a'
+  TEST_CHATBOT_SHA: 'b364caedc43f6c1d9ebf9416094cad020128b6ac'
+  TEST_CHATBOT_TREE: '393820499a63433fc5f6545aee4af60a490a694c'
   LEGACY_TEST_CHATBOT_SHA: '656c83821922ea820658b0233d5e7a21fe348aa0'
   LEGACY_TEST_CHATBOT_TREE: fb63e72633ba55d359346f2ed4aae2cad2e35e75
   MODERATION_ARTIFACT: tryfun-spring-boot-starter-moderation
@@ -517,6 +517,10 @@ jobs:
               ChatbotTurnManagerMapperJdbcReliabilityTest
               DifySseDrainCompatibilityTest
             )
+            if [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
+                        -name MissionHistoryProductionActivationTest.java -print -quit)" ]]; then
+              compat_tests+=(MissionHistoryProductionActivationTest)
+            fi
             tests+=("${compat_tests[@]}")
           fi
           broker_args=()
