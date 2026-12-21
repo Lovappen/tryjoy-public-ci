@@ -188,6 +188,24 @@ jobs:
             chatbot_tree="$TEST_CHATBOT_TREE"
           fi
           fetch_source tryfun-chatbot "${CHATBOT_SHA,,}" chatbot "$chatbot_tree"
+          if [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
+            fetch_source tryfun-chatbot 6608c2160a84dc88ef9d067baba7079b16be4874 broker-fixture 987eb90002142ded5bca32c8c94d3aba4907b1f8
+            fixture_dir=tryfun-chatbot-server/src/test/java/com/tryfun/chatbot/chat/dify
+            install_fixture() {
+              local file="$1" checksum="$2"
+              local source="broker-fixture/$fixture_dir/$file" target="chatbot/$fixture_dir/$file"
+              if [[ ! -f "$source" || -L "$source" || ! -f "$target" || -L "$target" ]] ||
+                 ! printf '%s  %s\n' "$checksum" "$source" | sha256sum --check --status ||
+                 ! install -m 0600 -- "$source" "$target"; then
+                echo 'FAIL: pinned broker test fixture' >&2
+                exit 1
+              fi
+            }
+            install_fixture DifyRocketMqHandoffCompatibilityTest.java 4dd5878e6e71adb0f2bfd32bbeb5f2941503fdb2b1b42f72d93b52f47a75963d
+            install_fixture DifySseDrainCompatibilityTest.java 1ca579c6a522072ea26bd2856c1f957e93028624f101b8c320ae3fada33d6aea
+            rm -rf -- broker-fixture
+            echo 'PASS: pinned broker test fixture'
+          fi
           if [[ ( "$CHATBOT_SHA" == "$COMPAT_CHATBOT_SHA" || "$VERIFY_FASTJSON_COMPATIBILITY" == true ) ]] &&
              [[ -z "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
                          -name DifyRocketMqHandoffCompatibilityTest.java -print -quit)" ]]; then
