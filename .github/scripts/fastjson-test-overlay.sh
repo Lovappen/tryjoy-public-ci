@@ -25,6 +25,12 @@ case "$SERVICE" in
     repository_service=chatbot
     module=tryfun-chatbot-server
     ;;
+  prod-admin)
+    [[ "$scope" == prod-candidate ]]
+    repository_service=admin
+    module=tryfun-admin-server
+    version=1.17.0-SNAPSHOT
+    ;;
   admin)
     approved=837a39834d0366b02aeb7901350687f13e89c9bf21588ef7aa9eb12f17d1dcba
     module=tryfun-admin-server
@@ -53,6 +59,7 @@ case "$scope" in
       game) approved=4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec ;;
       activity) approved=60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f ;;
       prod-chatbot) approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a ;;
+      prod-admin) approved=0fab5e879f77c1ba65604d08fcc1731697aee13b5a3807ec7c864ff1be880121 ;;
       *) false ;;
     esac
     ;;
