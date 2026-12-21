@@ -45,14 +45,44 @@ chmod 0500 regctl
 stage=login
 printf '%s\n' "$REGISTRY_TOKEN" | timeout 60s env -u REGISTRY_TOKEN docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
 unset REGISTRY_TOKEN
-stage=immutable-base
-timeout 60s ./regctl manifest get "$baseline" --format raw-body >base-manifest.json
+# Keep client errors private and emit only a fixed category.
+read_base() {
+  local status=0 reason
+  "$@" 2>client-error || status=$?
+  if [[ "$status" == 0 ]]; then
+    return 0
+  fi
+  if [[ "$status" == 124 || "$status" == 137 ]]; then
+    reason=TIMEOUT
+  elif grep -Eiq 'unauthorized|denied|authentication|\[http (401|403)\]|credentials|forbidden' client-error; then
+    reason=AUTH
+  elif grep -Eiq 'manifest unknown|blob unknown|\[http 404\]|(^|[^a-z])not found([^a-z]|$)' client-error; then
+    reason=NOT_FOUND
+  elif grep -Eiq 'unexpected digest|digest mismatch|digest did not match|checksum' client-error; then
+    reason=DIGEST
+  elif grep -Eiq 'TLS|timeout|deadline|connection|no such host|network|EOF|\[http (429|5[0-9]{2})\]' client-error; then
+    reason=TRANSPORT
+  else
+    reason=CLIENT_ERROR
+  fi
+  printf 'STATUS: %s failed (%s)\n' "$stage" "$reason" >&3
+  return "$status"
+}
+
+stage=base-manifest-read
+read_base timeout --kill-after=5s 60s ./regctl manifest get "$baseline" --format raw-body >base-manifest.json
+stage=base-manifest-digest
 printf '%s  base-manifest.json\n' "${BASE_DIGEST#sha256:}" | sha256sum --check --status
+stage=base-config-descriptor
 config_digest=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' base-manifest.json)
-timeout 60s ./regctl blob get "$repository" "$config_digest" >base-config.json
+stage=base-config-read
+read_base timeout --kill-after=5s 60s ./regctl blob get "$repository" "$config_digest" --format raw-body >base-config.json
+stage=base-config-digest
 printf '%s  base-config.json\n' "${config_digest#sha256:}" | sha256sum --check --status
-timeout 5m docker pull --platform linux/amd64 "$baseline"
-container=$(timeout 60s docker create --platform linux/amd64 "$baseline")
+stage=base-docker-pull
+read_base timeout --kill-after=5s 5m docker pull --platform linux/amd64 "$baseline"
+stage=base-docker-create
+container=$(read_base timeout --kill-after=5s 60s docker create --platform linux/amd64 "$baseline")
 # The container stays stopped. Copying as tar retains the existing file attributes.
 stage=base-files
 jar="$module-1.18.0-SNAPSHOT.jar"
