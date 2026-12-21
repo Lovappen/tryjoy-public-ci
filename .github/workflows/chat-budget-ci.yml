@@ -37,6 +37,11 @@ on:
         type: boolean
         default: false
 
+      verify_rev90_mission_image:
+        description: Verify the c86 mission image against the immutable rev90 runtime without publishing
+        type: boolean
+        default: false
+
       use_fastjson_baseline:
         description: Compare against Fastjson 1.2.83 with the same compatibility tests
         type: boolean
@@ -57,6 +62,7 @@ env:
   COMPAT_CHATBOT_TREE: '985e66b9a1d0e29c5d6f0146c1ee08b545ab0aa4'
   FASTJSON_MISSION_CHATBOT_SHA: 'c86c045195219c5da21f59b50b5b65911e3568ce'
   FASTJSON_MISSION_CHATBOT_TREE: 'bb5c1de051e2a59695cb92c45799a8741f65cf88'
+  REV90_BASE_IMAGE_DIGEST: 'sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92'
 
 jobs:
   verify:
@@ -85,12 +91,14 @@ jobs:
       - name: Fetch pinned sources
         env:
           RUN_DEBUG: ${{ runner.debug }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CHATBOT_SHA: ${{ inputs.chatbot_sha }}
           PUBLISH_TEST_IMAGE: ${{ inputs.publish_test_image }}
           MEASURE_TRANSFER: ${{ inputs.measure_transfer }}
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
           VERIFY_FASTJSON_COMPATIBILITY: ${{ inputs.verify_fastjson_compatibility }}
+          VERIFY_REV90_MISSION_IMAGE: ${{ inputs.verify_rev90_mission_image }}
           USE_FASTJSON_BASELINE: ${{ inputs.use_fastjson_baseline }}
           VERIFY_CANDIDATE_DEPENDENCY: ${{ inputs.verify_candidate_dependency }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
@@ -123,6 +131,24 @@ jobs:
           if [[ "$USE_FASTJSON_BASELINE" == true && "$VERIFY_FASTJSON_COMPATIBILITY" != true ]]; then
             echo 'FAIL: Fastjson baseline requires compatibility mode' >&2
             exit 1
+          fi
+          if [[ "$VERIFY_REV90_MISSION_IMAGE" == true ]]; then
+            if [[ "$GITHUB_ACTOR" != LincolnTryJoy ||
+                  "$GITHUB_TRIGGERING_ACTOR" != LincolnTryJoy ||
+                  "$RUNNER_ENVIRONMENT" != github-hosted ||
+                  "$GITHUB_REF" != refs/heads/main ||
+                  "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                  "$GITHUB_RUN_ATTEMPT" != 1 ||
+                  "$VERIFY_FASTJSON_COMPATIBILITY" != true ||
+                  "$CHATBOT_SHA" != "$FASTJSON_MISSION_CHATBOT_SHA" ||
+                  "$PUBLISH_TEST_IMAGE" != false ||
+                  "$MEASURE_TRANSFER" != false ||
+                  "$PREPARE_RELAY" != false ||
+                  "$VERIFY_COST_BOUNDARIES" != false ||
+                  "$USE_FASTJSON_BASELINE" != false ]]; then
+              echo 'FAIL: rev90 mission image mode requires the exact hosted c86 Fastjson path' >&2
+              exit 1
+            fi
           fi
           use_candidate="$VERIFY_CANDIDATE_DEPENDENCY"
           if [[ "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
@@ -244,6 +270,7 @@ jobs:
           PREPARE_RELAY: ${{ inputs.prepare_relay }}
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
           VERIFY_FASTJSON_COMPATIBILITY: ${{ inputs.verify_fastjson_compatibility }}
+          VERIFY_REV90_MISSION_IMAGE: ${{ inputs.verify_rev90_mission_image }}
           USE_FASTJSON_BASELINE: ${{ inputs.use_fastjson_baseline }}
         run: |
           set -euo pipefail
@@ -805,7 +832,8 @@ jobs:
           fi
           echo 'PASS: required test reports and budget metrics'
 
-          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true || "$PREPARE_RELAY" == true ]]; then
+          if [[ "$PUBLISH_TEST_IMAGE" == true || "$MEASURE_TRANSFER" == true ||
+                "$PREPARE_RELAY" == true || "$VERIFY_REV90_MISSION_IMAGE" == true ]]; then
             run_maven test-image-package chatbot -nsu -pl tryfun-chatbot-server -am \
               "${shared_versions[@]}" -DskipTests package
             zip=chatbot/tryfun-chatbot-server/target/tryfun-chatbot-server.zip
@@ -855,6 +883,158 @@ jobs:
             printf '%s\n' "${zip_hash%% *}" >zip-sha256
             echo 'PASS: package verification'
           fi
+
+      - name: Verify rev90 mission image packaging without publishing
+        if: ${{ inputs.verify_rev90_mission_image }}
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          [[ "$REGISTRY_HOST" == ccr.ccs.tencentyun.com ]]
+          [[ "$REV90_BASE_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$FASTJSON_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          base_image="$REGISTRY_HOST/tryjoy/meta-chatbot@$REV90_BASE_IMAGE_DIGEST"
+          packaged_jar="$PWD/image-context/tryfun-chatbot-server-1.18.0-SNAPSHOT.jar"
+          [[ -f "$packaged_jar" && ! -L "$packaged_jar" ]]
+          packaged_jar_hash=$(sha256sum <"$packaged_jar" | awk '{print $1}')
+          [[ "$packaged_jar_hash" =~ ^[0-9a-f]{64}$ ]]
+
+          docker_config=$(mktemp -d "$PWD/rev90-docker-auth.XXXXXX")
+          context="$PWD/rev90-mission-image-context"
+          candidate_container=''
+          cleanup() {
+            if [[ -n "$candidate_container" ]]; then
+              timeout --kill-after=2s 15s docker rm --volumes "$candidate_container" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$context" "$docker_config" \
+              "$PWD/rev90-base-inspect.json" "$PWD/rev90-candidate-inspect.json" \
+              "$PWD/rev90-candidate-container.json" "$PWD/rev90-candidate.jar" \
+              "$PWD/rev90-registry-login.log" "$PWD/rev90-base-pull.log" \
+              "$PWD/rev90-image-build.log"
+          }
+          trap cleanup EXIT
+          export DOCKER_CONFIG="$docker_config"
+          if ! (
+            [[ -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]] &&
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              timeout --kill-after=5s 60s env -u REGISTRY_TOKEN \
+                docker login "$REGISTRY_HOST" --username "$REGISTRY_USER" --password-stdin \
+                >rev90-registry-login.log 2>&1 &&
+            unset REGISTRY_TOKEN &&
+            timeout --kill-after=5s 5m docker pull --platform linux/amd64 "$base_image" \
+              >rev90-base-pull.log 2>&1
+          ); then
+            echo 'FAIL: rev90 base image pull' >&2
+            exit 1
+          fi
+          unset REGISTRY_TOKEN
+          docker image inspect "$base_image" >rev90-base-inspect.json
+          python3 - rev90-base-inspect.json "$base_image" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              images = json.load(stream)
+          if len(images) != 1:
+              raise SystemExit("invalid base image inspect")
+          image = images[0]
+          if sys.argv[2] not in (image.get("RepoDigests") or []):
+              raise SystemExit("base image digest readback mismatch")
+          if image.get("Os") != "linux" or image.get("Architecture") != "amd64":
+              raise SystemExit("base image platform mismatch")
+          if image.get("Config", {}).get("OnBuild"):
+              raise SystemExit("base image has unexpected build triggers")
+          PY
+          echo 'PASS: rev90 base image pulled and digest verified'
+
+          mkdir -m 0700 "$context"
+          cp -- "$packaged_jar" "$context/application.jar"
+          printf 'FROM %s\nCOPY --chown=webedit:webedit application.jar /home/webapps/tryfun-chatbot-server/tryfun-chatbot-server-1.18.0-SNAPSHOT.jar\n' \
+            "$base_image" >"$context/Dockerfile"
+          candidate_image="rev90-mission-image-verify:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if ! timeout --kill-after=5s 10m docker buildx build \
+              --load --platform linux/amd64 --network=none \
+              --provenance=false --sbom=false --pull=false \
+              --tag "$candidate_image" "$context" >rev90-image-build.log 2>&1; then
+            echo 'FAIL: rev90 mission image build' >&2
+            exit 1
+          fi
+
+          docker image inspect "$base_image" "$candidate_image" >rev90-candidate-inspect.json
+          python3 - rev90-candidate-inspect.json <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              images = json.load(stream)
+          if len(images) != 2:
+              raise SystemExit("invalid base/candidate image inspect")
+          base, candidate = images
+          config_keys = (
+              "Entrypoint", "Cmd", "User", "Env", "WorkingDir", "Volumes",
+              "StopSignal", "StopTimeout", "Healthcheck", "ExposedPorts", "Labels",
+              "Shell",
+          )
+          for key in config_keys:
+              if base.get("Config", {}).get(key) != candidate.get("Config", {}).get(key):
+                  raise SystemExit(f"runtime config changed: {key}")
+          if base.get("Os") != candidate.get("Os") or base.get("Architecture") != candidate.get("Architecture"):
+              raise SystemExit("candidate platform changed")
+          base_rootfs = base.get("RootFS", {})
+          candidate_rootfs = candidate.get("RootFS", {})
+          base_layers = base_rootfs.get("Layers") or []
+          candidate_layers = candidate_rootfs.get("Layers") or []
+          if base_rootfs.get("Type") != candidate_rootfs.get("Type") or \
+             len(candidate_layers) != len(base_layers) + 1 or \
+             candidate_layers[:-1] != base_layers:
+              raise SystemExit("candidate rootfs is not base plus one layer")
+          PY
+
+          candidate_container=$(timeout --kill-after=2s 45s docker create --network none "$candidate_image")
+          [[ "$candidate_container" =~ ^[0-9a-f]{64}$ ]]
+          timeout --kill-after=2s 15s docker inspect "$candidate_container" >rev90-candidate-container.json
+          python3 - rev90-candidate-container.json <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              containers = json.load(stream)
+          if len(containers) != 1:
+              raise SystemExit("invalid candidate container inspect")
+          state = containers[0].get("State", {})
+          if state.get("Status") != "created" or state.get("Running"):
+              raise SystemExit("candidate container was started")
+          PY
+          timeout --kill-after=2s 30s docker cp \
+            "$candidate_container:/home/webapps/tryfun-chatbot-server/tryfun-chatbot-server-1.18.0-SNAPSHOT.jar" \
+            rev90-candidate.jar >/dev/null 2>&1
+          candidate_jar_hash=$(sha256sum <rev90-candidate.jar | awk '{print $1}')
+          [[ "$candidate_jar_hash" == "$packaged_jar_hash" ]]
+          FASTJSON_SHA256="$FASTJSON_SHA256" python3 - rev90-candidate.jar <<'PY'
+          import hashlib
+          import os
+          import sys
+          import zipfile
+
+          expected = os.environ["FASTJSON_SHA256"]
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              matches = [
+                  entry for entry in archive.infolist()
+                  if entry.filename.startswith("BOOT-INF/lib/fastjson-")
+              ]
+              if len(matches) != 1 or matches[0].filename != "BOOT-INF/lib/fastjson-1.2.84.jar":
+                  raise SystemExit("unexpected nested Fastjson dependency")
+              actual = hashlib.sha256(archive.read(matches[0])).hexdigest()
+          if actual != expected:
+              raise SystemExit("nested Fastjson checksum mismatch")
+          PY
+          candidate_config_digest=$(jq -er '.[1].Id | select(test("^sha256:[0-9a-f]{64}$"))' rev90-candidate-inspect.json)
+          printf 'PASS: rev90 mission image verified base=%s candidate_config=%s jar_sha256=%s fastjson_sha256=%s\n' \
+            "$REV90_BASE_IMAGE_DIGEST" "$candidate_config_digest" "$candidate_jar_hash" "$FASTJSON_SHA256"
 
       - name: Pull the private Java 8 base and build the TEST image
         if: ${{ (inputs.publish_test_image || inputs.measure_transfer || inputs.prepare_relay) && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
