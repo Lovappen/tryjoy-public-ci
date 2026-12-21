@@ -1,0 +1,42 @@
+name: Fastjson exact-image serialization compatibility
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        type: choice
+        required: true
+        options: [app, game, activity]
+      base_digest:
+        type: string
+        required: true
+      candidate_digest:
+        type: string
+        required: true
+      candidate_run:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastjson-exact-compatibility-${{ inputs.service }}
+
+jobs:
+  rehearsal:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare Fastjson serialization in isolated containers
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          SERVICE: ${{ inputs.service }}
+          REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/fastjson-exact-compatibility.sh
