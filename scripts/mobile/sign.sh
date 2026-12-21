@@ -19,6 +19,12 @@ case "$PLATFORM" in
     export ASC_KEY_JSON_PATH="$work/asc-key.json"
     printf '%s' "$APP_STORE_CN_JSON_B64" | base64 --decode > "$ASC_KEY_JSON_PATH"
     unset APP_STORE_CN_JSON_B64
+    if [[ "$MODE" == prepare ]]; then
+      : "${IOS_ADHOC_CERTIFICATE_ID:?}" "${IOS_ADHOC_DEVICE_IDS:?}"
+      bundle exec ruby tools/signing/prepare_metafun_adhoc.rb --create "$work/signing-source" "$MATCH_SOURCE_SHA"
+      rm "$ASC_KEY_JSON_PATH"
+      exit 0
+    fi
     bundle exec ruby tools/signing/install_metafun_signing.rb "$work/signing-source" "$MATCH_SOURCE_SHA"
     rm "$ASC_KEY_JSON_PATH"
     unset ASC_KEY_JSON_PATH MATCH_PASSWORD

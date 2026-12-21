@@ -13,6 +13,7 @@ export APPROVED_SHA="$SOURCE_SHA"
 
 bash guard.sh
 PLATFORM=ios MODE=sign bash guard.sh
+PLATFORM=ios MODE=prepare bash guard.sh
 
 reject() {
   if "$@" >/dev/null 2>&1; then
@@ -32,6 +33,7 @@ reject env RUNNER_ENVIRONMENT=self-hosted bash guard.sh
 reject env RUN_DEBUG=1 bash guard.sh
 reject env PLATFORM=unknown bash guard.sh
 reject env MODE=unknown bash guard.sh
+reject env PLATFORM=android MODE=prepare bash guard.sh
 
 fixture='synthetic private process output'
 [[ "$(bash run-quiet.sh fixture printf '%s\n' "$fixture")" == 'PASS: fixture' ]]

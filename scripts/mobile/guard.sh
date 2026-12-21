@@ -16,7 +16,8 @@ if [[ ! "${SOURCE_REPOSITORY:-}" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ ||
       ! "${SOURCE_SHA:-}" =~ ^[a-f0-9]{40}$ ||
       "${SOURCE_SHA:-}" != "${APPROVED_SHA:-}" ||
       ! "${PLATFORM:-}" =~ ^(android|ios)$ ||
-      ! "${MODE:-}" =~ ^(verify|sign)$ ]]; then
+      ! "${MODE:-}" =~ ^(verify|prepare|sign)$ ||
+      ( "$MODE" == prepare && "$PLATFORM" != ios ) ]]; then
   echo 'FAIL: mobile workflow approval or input'
   exit 1
 fi
