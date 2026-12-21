@@ -143,6 +143,34 @@ report_jvm_start_failure() {
   printf 'STATUS: JVM fixture startup failed category=%s state=%s\n' "$category" "$state" >&3
 }
 
+start_jvm_container() {
+  local details="$work/docker-start-private" category=UNCLASSIFIED status
+  if (ulimit -f 128; timeout --kill-after=2s 20s docker start "$container") 2>"$details"; then
+    rm -f -- "$details"
+    return 0
+  else
+    status=$?
+  fi
+  if [[ "$status" == 124 || "$status" == 137 ]]; then
+    category=TIMEOUT
+  elif grep -Eiq 'logging driver|log-opt|max-file|max-size' "$details"; then
+    category=LOGGING_DRIVER
+  elif grep -Eiq 'error mounting|invalid mount|mount .*(not a directory|no such file)|bind source path' "$details"; then
+    category=MOUNT
+  elif grep -Eiq 'memory limit|memory reservation|cgroup|out of memory|resource temporarily unavailable' "$details"; then
+    category=RESOURCES
+  elif grep -Eiq 'no space left on device|read-only file system' "$details"; then
+    category=HOST_FILESYSTEM
+  elif grep -Eiq 'permission denied|operation not permitted' "$details"; then
+    category=PERMISSIONS
+  elif grep -Eiq 'OCI runtime|shim task|containerd|docker daemon' "$details"; then
+    category=ENGINE
+  fi
+  rm -f -- "$details"
+  printf 'STATUS: Docker fixture start failed category=%s exit=%s\n' "$category" "$status" >&3
+  return "$status"
+}
+
 rehearse() {
   local label=$1 pid state signal_observed=false
   shift
@@ -178,7 +206,11 @@ rehearse() {
     fi
   fi
   stage="$label-start"
-  timeout --kill-after=2s 20s docker start "$container"
+  if [[ "$label" == jvm-remedy ]]; then
+    start_jvm_container
+  else
+    timeout --kill-after=2s 20s docker start "$container"
+  fi
   stage="$label-ready"
   local deadline=$((SECONDS + 30))
   while ! read_marker ready; do
