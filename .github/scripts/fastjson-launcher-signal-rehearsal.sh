@@ -115,12 +115,22 @@ read_marker() {
 rehearse() {
   local label=$1 pid state signal_observed=false
   shift
-  local -a limits=(--network none --memory 256m --memory-swap 256m --cpus 1 --pids-limit 64
+  local memory=256m pids=64
+  if [[ "$label" == jvm-remedy ]]; then
+    memory=4g
+    pids=128
+  fi
+  local -a limits=(--network none --memory "$memory" --memory-swap "$memory" --cpus 1 --pids-limit "$pids"
     --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no
     --env "SERVICE_CODE=$module" --env "SERVICE_VERSION=$version"
-    --env ENV=release --env SPRING_PROFILES_ACTIVE=release
-    --mount "type=bind,src=$work/java,dst=$java,readonly")
-  if [[ "$label" == remedy ]]; then
+    --env ENV=release --env SPRING_PROFILES_ACTIVE=release)
+  if [[ "$label" == jvm-remedy ]]; then
+    limits+=(--env "FIXTURE_MARKER=$marker"
+      --mount "type=bind,src=$work/shutdown-hook.jar,dst=$jar,readonly")
+  else
+    limits+=(--mount "type=bind,src=$work/java,dst=$java,readonly")
+  fi
+  if [[ "$label" == remedy || "$label" == jvm-remedy ]]; then
     limits+=(--mount "type=bind,src=$work/exec-init,dst=/home/springboot/init.sh,readonly")
   fi
   stage="$label-create"
@@ -144,7 +154,7 @@ rehearse() {
   done
   pid=$(cat "$work/ready")
   [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-  if [[ "$label" == control || "$label" == remedy ]]; then
+  if [[ "$label" == control || "$label" == remedy || "$label" == jvm-remedy ]]; then
     [[ "$pid" == 1 ]]
   fi
 
@@ -171,6 +181,16 @@ rehearse() {
     timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
       jq -e '.OOMKilled == false and .Error == "" and .Running == false and .ExitCode == 0'
     printf 'RESULT: remedy TERM_RECEIVED_AS_PID1_AND_EXITED\n' >&3
+  elif [[ "$label" == jvm-remedy ]]; then
+    [[ "$signal_observed" == true ]]
+    stage=jvm-remedy-exit
+    local exit_code
+    exit_code=$(timeout --kill-after=2s 10s docker wait "$container")
+    [[ "$exit_code" == 0 || "$exit_code" == 143 ]]
+    timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
+      jq -e --argjson code "$exit_code" \
+        '.OOMKilled == false and .Error == "" and .Running == false and .ExitCode == $code'
+    printf 'RESULT: real JVM PID1 shutdown hook and timely exit\n' >&3
   elif [[ "$signal_observed" == true ]]; then
     printf 'RESULT: %s TERM_RECEIVED\n' "$label" >&3
   elif [[ "$(jq -r .Running <<<"$state")" == true ]]; then
@@ -226,4 +246,51 @@ PYTHON
   bash -n "$work/exec-init"
   # Replace the outer shell at the same boundary; the image entrypoint remains bash -c.
   rehearse remedy "$candidate_ref" 'exec /home/springboot/init.sh start'
+
+  stage=jvm-fixture
+  mkdir "$work/classes"
+  cat >"$work/ShutdownHook.java" <<'JAVA'
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.CountDownLatch;
+
+public final class ShutdownHook {
+    private static String read(String path) throws IOException {
+        return new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.US_ASCII).trim();
+    }
+
+    private static void mark(String path, String value) throws IOException {
+        Files.write(Paths.get(path), value.getBytes(StandardCharsets.US_ASCII),
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (!"1.8".equals(System.getProperty("java.specification.version"))
+                || !read("/proc/self/stat").startsWith("1 ")
+                || !"java".equals(read("/proc/1/comm"))) {
+            throw new IllegalStateException("Unexpected JVM identity");
+        }
+        final String marker = System.getenv("FIXTURE_MARKER");
+        if (marker == null || !marker.matches("/tmp/fastjson-signal-[0-9]+")) {
+            throw new IllegalStateException("Unexpected marker path");
+        }
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
+                mark(marker + ".term", "TERM");
+            } catch (IOException error) {
+                throw new IllegalStateException("Shutdown hook marker failed", error);
+            }
+        }));
+        mark(marker + ".ready", "1");
+        new CountDownLatch(1).await();
+    }
+}
+JAVA
+  timeout --kill-after=2s 30s javac --release 8 -d "$work/classes" "$work/ShutdownHook.java"
+  timeout --kill-after=2s 20s jar cfe "$work/shutdown-hook.jar" ShutdownHook -C "$work/classes" .
+  chmod 0444 "$work/shutdown-hook.jar"
+  rehearse jvm-remedy "$candidate_ref" 'exec /home/springboot/init.sh start'
 fi
