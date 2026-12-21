@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 exec 3>&1
+scope=${FASTJSON_SCOPE:-test}
+scope_label=TEST
 stage=guard
-trap 'printf "::error::TEST overlay failed during %s\n" "$stage" >&3' ERR
+trap 'printf "::error::%s overlay failed during %s\n" "$scope_label" "$stage" >&3' ERR
 exec >/dev/null 2>&1
 [[ -z "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]
 [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$REGISTRY" == ccr.ccs.tencentyun.com ]]
@@ -12,6 +14,23 @@ case "$SERVICE" in
   app) approved=4741ab1a2e25e6d35bd652557842115c0e302af89738140451e56e836ed34b9b; module=tryfun-app ;;
   game) approved=a2b4074b41478384439072758800f54e15cd5dfa472d0c7972e923ec6c407fa0; module=tryfun-game-server ;;
   activity) approved=3f2a6a99928fde1f48cdbb3b7e03aaf023a3ea94ab66c957ee6b7c5aa4b2f83c; module=tryfun-activity-server ;;
+  *) exit 1 ;;
+esac
+relay_tag_prefix=test-fastjson-relay
+relay_receiver=--app-base
+case "$scope" in
+  test) ;;
+  prod-candidate)
+    [[ "$PUBLISH" == false && ( "$PRIVATE_RELAY" == measure || "$PRIVATE_RELAY" == publish ) ]]
+    scope_label='Production candidate'
+    relay_tag_prefix=prod-fastjson-capsule
+    relay_receiver=--prod-candidate
+    case "$SERVICE" in
+      app) approved=2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4 ;;
+      game) approved=4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec ;;
+      activity) approved=60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f ;;
+    esac
+    ;;
   *) exit 1 ;;
 esac
 printf %s "$BASE_DIGEST" | sha256sum | awk '{print $1}' | grep -Fxq "$approved"
@@ -101,7 +120,7 @@ curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 1
 printf '%s  fastjson.jar\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d | sha256sum --check --status
 stage=overlay-verification
 timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar" 3>&3
-echo 'PASS: verified TEST overlay from Fastjson 1.2.83 to 1.2.84' >&3
+printf 'PASS: verified %s overlay from Fastjson 1.2.83 to 1.2.84\n' "$scope_label" >&3
 
 require_unused_tag() {
   local response status=0 prefix body
@@ -137,7 +156,7 @@ if [[ "$PRIVATE_RELAY" != off ]]; then
   fi
   stage=private-capsule-transport
   python3 "$scripts/wrap-transfer.py" "$media_type"
-  tag="$repository:test-fastjson-relay-$GITHUB_RUN_ID"
+  tag="$repository:$relay_tag_prefix-$GITHUB_RUN_ID"
   manifest=relay-manifest.json
   parts=(relay-config.json relay-layer.tar.gz)
 fi
@@ -172,10 +191,10 @@ if [[ "$PUBLISH" == true || "$PRIVATE_RELAY" == publish ]]; then
   if [[ "$PRIVATE_RELAY" == publish ]]; then
     stage=verify-private-relay
     export PATH="$work:$PATH"
-    timeout --kill-after=5s 10m python3 "$scripts/receive-transfer.py" --app-base "$BASE_DIGEST" \
+    timeout --kill-after=5s 10m python3 "$scripts/receive-transfer.py" "$relay_receiver" "$BASE_DIGEST" \
       --verify-only "$repository" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$capsule_digest" "$target_digest" "$digest" >verify
     [[ "$(cat verify)" == "TRANSFER_OK mode=verify-only run_id=$GITHUB_RUN_ID source_sha=$GITHUB_SHA target_digest=$target_digest" ]]
-    echo 'PASS: private TEST relay capsule published and verified' >&3
+    printf 'PASS: private %s relay capsule published and verified\n' "$scope_label" >&3
   else
     echo 'PASS: private TEST tag published and verified' >&3
   fi
