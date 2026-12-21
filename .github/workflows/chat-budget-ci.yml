@@ -42,6 +42,11 @@ on:
         type: boolean
         default: false
 
+      publish_rev90_mission_image:
+        description: Publish the verified c86 mission image to the private TCR without deployment
+        type: boolean
+        default: false
+
       use_fastjson_baseline:
         description: Compare against Fastjson 1.2.83 with the same compatibility tests
         type: boolean
@@ -99,6 +104,7 @@ jobs:
           VERIFY_COST_BOUNDARIES: ${{ inputs.verify_cost_boundaries }}
           VERIFY_FASTJSON_COMPATIBILITY: ${{ inputs.verify_fastjson_compatibility }}
           VERIFY_REV90_MISSION_IMAGE: ${{ inputs.verify_rev90_mission_image }}
+          PUBLISH_REV90_MISSION_IMAGE: ${{ inputs.publish_rev90_mission_image }}
           USE_FASTJSON_BASELINE: ${{ inputs.use_fastjson_baseline }}
           VERIFY_CANDIDATE_DEPENDENCY: ${{ inputs.verify_candidate_dependency }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
@@ -147,6 +153,12 @@ jobs:
                   "$VERIFY_COST_BOUNDARIES" != false ||
                   "$USE_FASTJSON_BASELINE" != false ]]; then
               echo 'FAIL: rev90 mission image mode requires the exact hosted c86 Fastjson path' >&2
+              exit 1
+            fi
+          fi
+          if [[ "$PUBLISH_REV90_MISSION_IMAGE" == true ]]; then
+            if [[ "$VERIFY_REV90_MISSION_IMAGE" != true ]]; then
+              echo 'FAIL: rev90 mission image publish requires verify_rev90_mission_image' >&2
               exit 1
             fi
           fi
@@ -1035,6 +1047,101 @@ jobs:
           candidate_config_digest=$(jq -er '.[1].Id | select(test("^sha256:[0-9a-f]{64}$"))' rev90-candidate-inspect.json)
           printf 'PASS: rev90 mission image verified base=%s candidate_config=%s jar_sha256=%s fastjson_sha256=%s\n' \
             "$REV90_BASE_IMAGE_DIGEST" "$candidate_config_digest" "$candidate_jar_hash" "$FASTJSON_SHA256"
+
+      - name: Publish verified rev90 mission image to private TCR
+        if: ${{ inputs.publish_rev90_mission_image }}
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          IMAGE_REPOSITORY: ${{ vars.CHATBOT_TEST_IMAGE_REPOSITORY }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/chat-budget"
+          [[ "$REGISTRY_HOST" == ccr.ccs.tencentyun.com ]]
+          [[ "$IMAGE_REPOSITORY" == ccr.ccs.tencentyun.com/tryjoy/meta-chatbot ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          source_image="rev90-mission-image-verify:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tag="mission-rev90-${FASTJSON_MISSION_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+          image="$IMAGE_REPOSITORY:$tag"
+          work="$PWD/rev90-publish"
+          mkdir -m 0700 "$work" "$work/docker"
+          export DOCKER_CONFIG="$work/docker"
+          export REGCTL_CONFIG="$work/regctl.json"
+          printf '{}\n' >"$REGCTL_CONFIG"
+          cleanup() {
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+
+          candidate_config_digest=$(docker image inspect "$source_image" --format '{{.Id}}')
+          [[ "$candidate_config_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if ! (
+            [[ -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]] &&
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              timeout --kill-after=5s 60s env -u REGISTRY_TOKEN \
+                docker login "$REGISTRY_HOST" --username "$REGISTRY_USER" --password-stdin \
+                >"$work/login.log" 2>&1
+          ); then
+            echo 'FAIL: rev90 mission TCR login' >&2
+            exit 1
+          fi
+          unset REGISTRY_TOKEN
+          if ! (
+            curl --disable --fail --silent --show-error --location --max-redirs 2 \
+              --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+              https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 \
+              --output "$work/regctl" >"$work/regctl-download.log" 2>&1 &&
+            printf '%s  %s\n' \
+              5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4 \
+              "$work/regctl" | sha256sum --check --status &&
+            chmod 0500 "$work/regctl"
+          ); then
+            echo 'FAIL: rev90 mission registry client' >&2
+            exit 1
+          fi
+
+          status=0
+          lookup=$(timeout --kill-after=5s 60s "$work/regctl" --verbosity error \
+            manifest head "$image" --require-digest 2>&1) || status=$?
+          prefix="failed to request manifest head $image: "
+          if [[ "$status" != 1 ]]; then
+            echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
+            exit 1
+          fi
+          if [[ "$lookup" != "${prefix}not found [http 404]" ]]; then
+            prefix+="request failed: not found [http 404]:"
+            if [[ "$lookup" != "$prefix"* ]]; then
+              echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
+              exit 1
+            fi
+            body="${lookup#"$prefix"}"
+            if [[ -n "${body//[[:space:]]/}" ]] &&
+               ! jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' <<<"$body" >/dev/null; then
+              echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
+              exit 1
+            fi
+          fi
+
+          if ! timeout --kill-after=5s 60s docker tag "$source_image" "$image" >/dev/null 2>&1 ||
+             ! timeout --kill-after=5s 25m docker push "$image" >"$work/push.log" 2>&1; then
+            echo 'FAIL: rev90 mission TCR push' >&2
+            exit 1
+          fi
+          timeout --kill-after=5s 60s "$work/regctl" manifest get "$image" --format raw-body \
+            >"$work/manifest.json"
+          jq -e --arg config "$candidate_config_digest" \
+            '.schemaVersion == 2 and .config.digest == $config and
+             (.layers | type == "array" and length > 0)' \
+            "$work/manifest.json" >/dev/null
+          manifest_digest="sha256:$(sha256sum <"$work/manifest.json" | awk '{print $1}')"
+          timeout --kill-after=5s 60s "$work/regctl" manifest get \
+            "$IMAGE_REPOSITORY@$manifest_digest" --format raw-body >"$work/immutable.json"
+          cmp -- "$work/manifest.json" "$work/immutable.json"
+          printf 'PASS: rev90 mission image published tag=%s manifest=%s config=%s source=%s base=%s\n' \
+            "$tag" "$manifest_digest" "$candidate_config_digest" \
+            "$FASTJSON_MISSION_CHATBOT_SHA" "$REV90_BASE_IMAGE_DIGEST"
 
       - name: Pull the private Java 8 base and build the TEST image
         if: ${{ (inputs.publish_test_image || inputs.measure_transfer || inputs.prepare_relay) && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}
