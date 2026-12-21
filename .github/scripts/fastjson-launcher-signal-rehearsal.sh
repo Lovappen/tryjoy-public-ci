@@ -10,10 +10,10 @@ base=$(jq -er '.inputs.base_digest | strings' "$GITHUB_EVENT_PATH")
 candidate=$(jq -er '.inputs.candidate_digest | strings' "$GITHUB_EVENT_PATH")
 candidate_run=$(jq -er '.inputs.candidate_run | strings' "$GITHUB_EVENT_PATH")
 verify_chatbot_exec=$(jq -r '.inputs.verify_chatbot_exec // "false"' "$GITHUB_EVENT_PATH")
-[[ "$verify_chatbot_exec" == false || ( "$verify_chatbot_exec" == true && "$SERVICE" == prod-chatbot ) ]]
+[[ "$verify_chatbot_exec" == false || ( "$verify_chatbot_exec" == true && ( "$SERVICE" == prod-chatbot || "$SERVICE" == prod-chatbot-rev87 ) ) ]]
 agent_digest=$(jq -r '.inputs.chatbot_agent_digest // ""' "$GITHUB_EVENT_PATH")
 if [[ -n "$agent_digest" ]]; then
-  [[ "$SERVICE" == prod-chatbot && "$verify_chatbot_exec" == true && "$agent_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+  [[ ( "$SERVICE" == prod-chatbot || "$SERVICE" == prod-chatbot-rev87 ) && "$verify_chatbot_exec" == true && "$agent_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
   printf %s "$agent_digest" | sha256sum | awk '{print $1}' |
     grep -Fxq 5614453ba872e22a3b3bab4c7a31f6031cdd5f186370fa4c9f6db12a401da0e7
 fi
@@ -27,6 +27,14 @@ case "$SERVICE" in
   prod-chatbot)
     [[ "$candidate_run" == 50729233514 ]]
     approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a
+    module=tryfun-chatbot-server
+    repository_service=chatbot
+    ;;
+  prod-chatbot-rev87)
+    [[ "$candidate_run" == 50744803658 && "$verify_chatbot_exec" == true && -n "$agent_digest" ]]
+    approved=2df4ae0897b1d2115b5ffcb4cc102733bcde492f88e759a812215a1818089890
+    printf %s "$candidate" | sha256sum | awk '{print $1}' |
+      grep -Fxq 187cabdab9c5d85c9dd5ce7190ebdcbacd90ca9badb4d37ac8fc04ce012b0a31
     module=tryfun-chatbot-server
     repository_service=chatbot
     ;;
