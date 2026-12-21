@@ -112,16 +112,50 @@ read_marker() {
     [[ -f "$work/$kind" && ! -L "$work/$kind" && $(wc -c <"$work/$kind") -le 12 ]]
 }
 
+report_jvm_start_failure() {
+  local details="$work/jvm-startup-private" category=UNCLASSIFIED state
+  state=$(timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
+    jq -ce '{running: .Running, exit: .ExitCode, oom: .OOMKilled}') || state=null
+  if timeout --kill-after=1s 5s docker logs --tail 80 "$container" >"$details" 2>&1; then
+    if grep -Fq 'JVM_FIXTURE_INVALID JAVA_VERSION' "$details"; then
+      category=JAVA_VERSION
+    elif grep -Fq 'JVM_FIXTURE_INVALID PID' "$details"; then
+      category=PID
+    elif grep -Fq 'JVM_FIXTURE_INVALID MARKER_PATH' "$details"; then
+      category=MARKER_PATH
+    elif grep -Fq 'JVM_FIXTURE_INVALID FIXTURE_IO' "$details"; then
+      category=FIXTURE_IO
+    elif grep -Eiq 'agent library failed|processing of -javaagent failed|premain|java\.lang\.instrument' "$details"; then
+      category=AGENT
+    elif grep -Eiq 'java\.rmi|ExportException|address already in use' "$details"; then
+      category=LISTENER
+    elif grep -Eiq 'unable to access jarfile|jar manifest|could not find or load main class|UnsupportedClassVersionError' "$details"; then
+      category=JAR_OR_MAIN_CLASS
+    elif grep -Eiq 'unrecognized (vm )?option|could not (create the java virtual machine|reserve enough space|allocate)|unable to create new native thread' "$details"; then
+      category=JVM_INITIALIZATION
+    elif grep -Eiq 'permission denied|read-only file system' "$details"; then
+      category=FILESYSTEM
+    fi
+  else
+    category=LOG_UNAVAILABLE
+  fi
+  rm -f -- "$details"
+  printf 'STATUS: JVM fixture startup failed category=%s state=%s\n' "$category" "$state" >&3
+}
+
 rehearse() {
   local label=$1 pid state signal_observed=false
   shift
   local memory=256m pids=64
+  local -a logging=(--log-driver none)
   if [[ "$label" == jvm-remedy ]]; then
     memory=4g
     pids=128
+    # Read only on a failure, classify in private, and remove with the container.
+    logging=(--log-driver local --log-opt max-size=128k --log-opt max-file=1)
   fi
   local -a limits=(--network none --memory "$memory" --memory-swap "$memory" --cpus 1 --pids-limit "$pids"
-    --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no
+    --cap-drop ALL --security-opt no-new-privileges "${logging[@]}" --restart no
     --env "SERVICE_CODE=$module" --env "SERVICE_VERSION=$version"
     --env ENV=release --env SPRING_PROFILES_ACTIVE=release)
   if [[ "$label" == jvm-remedy ]]; then
@@ -145,11 +179,16 @@ rehearse() {
   fi
   stage="$label-start"
   timeout --kill-after=2s 20s docker start "$container"
-  stage="$label-shim-ready"
+  stage="$label-ready"
   local deadline=$((SECONDS + 30))
   while ! read_marker ready; do
-    [[ "$SECONDS" -lt "$deadline" ]]
-    [[ "$(timeout --kill-after=1s 3s docker inspect --format '{{.State.Running}}' "$container")" == true ]]
+    if [[ "$SECONDS" -ge "$deadline" ]] ||
+       [[ "$(timeout --kill-after=1s 3s docker inspect --format '{{.State.Running}}' "$container")" != true ]]; then
+      if [[ "$label" == jvm-remedy ]]; then
+        report_jvm_start_failure
+      fi
+      false
+    fi
     sleep 1
   done
   pid=$(cat "$work/ready")
@@ -247,16 +286,22 @@ public final class ShutdownHook {
                     StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
     }
 
+    private static void check(boolean condition, String category) {
+        if (!condition) {
+            System.err.println("JVM_FIXTURE_INVALID " + category);
+            System.exit(4);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
-        if (!"1.8".equals(System.getProperty("java.specification.version"))
-                || !read("/proc/self/stat").startsWith("1 ")
-                || !"java".equals(read("/proc/1/comm"))) {
-            throw new IllegalStateException("Unexpected JVM identity");
+        check("1.8".equals(System.getProperty("java.specification.version")), "JAVA_VERSION");
+        try {
+            check(read("/proc/self/stat").startsWith("1 "), "PID");
+        } catch (IOException error) {
+            check(false, "FIXTURE_IO");
         }
         final String marker = System.getenv("FIXTURE_MARKER");
-        if (marker == null || !marker.matches("/tmp/fastjson-signal-[0-9]+")) {
-            throw new IllegalStateException("Unexpected marker path");
-        }
+        check(marker != null && marker.matches("/tmp/fastjson-signal-[0-9]+"), "MARKER_PATH");
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
                 mark(marker + ".term", "TERM");
@@ -264,7 +309,11 @@ public final class ShutdownHook {
                 throw new IllegalStateException("Shutdown hook marker failed", error);
             }
         }));
-        mark(marker + ".ready", "1");
+        try {
+            mark(marker + ".ready", "1");
+        } catch (IOException error) {
+            check(false, "FIXTURE_IO");
+        }
         new CountDownLatch(1).await();
     }
 }
