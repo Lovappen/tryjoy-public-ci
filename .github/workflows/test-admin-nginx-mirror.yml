@@ -1,0 +1,35 @@
+name: Mirror the pinned TEST Admin Nginx image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-admin-nginx-mirror
+
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' &&
+      github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Copy and verify the exact amd64 image
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/test-admin-nginx-mirror.sh
