@@ -9,6 +9,8 @@ exec >/dev/null 2>&1
 base=$(jq -er '.inputs.base_digest | strings' "$GITHUB_EVENT_PATH")
 candidate=$(jq -er '.inputs.candidate_digest | strings' "$GITHUB_EVENT_PATH")
 candidate_run=$(jq -er '.inputs.candidate_run | strings' "$GITHUB_EVENT_PATH")
+verify_chatbot_exec=$(jq -r '.inputs.verify_chatbot_exec // "false"' "$GITHUB_EVENT_PATH")
+[[ "$verify_chatbot_exec" == false || ( "$verify_chatbot_exec" == true && "$SERVICE" == prod-chatbot ) ]]
 [[ "$base" =~ ^sha256:[0-9a-f]{64}$ && "$candidate" =~ ^sha256:[0-9a-f]{64}$ && "$base" != "$candidate" ]]
 [[ "$candidate_run" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ ]]
 repository_service="$SERVICE"
@@ -118,9 +120,12 @@ rehearse() {
     --env "SERVICE_CODE=$module" --env "SERVICE_VERSION=$version"
     --env ENV=release --env SPRING_PROFILES_ACTIVE=release
     --mount "type=bind,src=$work/java,dst=$java,readonly")
+  if [[ "$label" == remedy ]]; then
+    limits+=(--mount "type=bind,src=$work/exec-init,dst=/home/springboot/init.sh,readonly")
+  fi
   stage="$label-create"
   container=$(timeout --kill-after=2s 30s docker create "${limits[@]}" "$@")
-  if [[ "$label" != control ]]; then
+  if [[ "$label" == original || "$label" == candidate ]]; then
     stage="$label-launcher"
     timeout --kill-after=2s 10s docker cp "$container:/home/springboot/init.sh" "$work/$label-init"
     [[ -f "$work/$label-init" && ! -L "$work/$label-init" ]]
@@ -139,7 +144,7 @@ rehearse() {
   done
   pid=$(cat "$work/ready")
   [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-  if [[ "$label" == control ]]; then
+  if [[ "$label" == control || "$label" == remedy ]]; then
     [[ "$pid" == 1 ]]
   fi
 
@@ -159,6 +164,13 @@ rehearse() {
   if [[ "$label" == control ]]; then
     [[ "$signal_observed" == true ]]
     printf 'RESULT: control TERM_RECEIVED\n' >&3
+  elif [[ "$label" == remedy ]]; then
+    [[ "$signal_observed" == true ]]
+    stage=remedy-shim-exit
+    [[ "$(timeout --kill-after=2s 10s docker wait "$container")" == 0 ]]
+    timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container" |
+      jq -e '.OOMKilled == false and .Error == "" and .Running == false and .ExitCode == 0'
+    printf 'RESULT: remedy TERM_RECEIVED_AS_PID1_AND_EXITED\n' >&3
   elif [[ "$signal_observed" == true ]]; then
     printf 'RESULT: %s TERM_RECEIVED\n' "$label" >&3
   elif [[ "$(jq -r .Running <<<"$state")" == true ]]; then
@@ -179,3 +191,39 @@ printf 'STATUS: Docker TERM delivery only\n' >&3
 rehearse control --entrypoint "$java" "$candidate_ref" -jar "$jar"
 rehearse original "$base_ref"
 rehearse candidate "$candidate_ref"
+
+if [[ "$verify_chatbot_exec" == true ]]; then
+  stage=remedy-launcher-config
+  timeout --kill-after=2s 15s docker image inspect "$candidate_ref" |
+    jq -e '.[0].Config |
+           .Entrypoint == ["/bin/bash", "-c"] and .Cmd == ["/home/springboot/init.sh start"]'
+
+  stage=remedy-source-rewrite
+  python3 - "$work/candidate-init" "$work/exec-init" <<'PYTHON'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+source, output = map(Path, sys.argv[1:])
+original = source.read_bytes()
+expected = "b6b1803c9fc625172131b60654d813d7f4f4a0769f82622a281a9790a7048297"
+if hashlib.sha256(original).hexdigest() != expected:
+    raise ValueError("Unexpected launcher checksum")
+handoffs = list(re.finditer(rb"(?m)^[ \t]*(\$LAUNCH_SCRIPT)[ \t]*\r?$", original))
+if len(handoffs) != 1:
+    raise ValueError("Unexpected launcher handoff")
+handoff = handoffs[0]
+if not re.match(rb"\n(?:[ \t]*\r?\n)*[ \t]*return[ \t]+0;?[ \t]*(?:\r?\n|$)",
+                original[handoff.end():]):
+    raise ValueError("Unexpected code after launcher handoff")
+position = handoff.start(1)
+# Keep the original variable expansion and change only the final process handoff.
+output.write_bytes(original[:position] + b"exec " + original[position:])
+PYTHON
+  chmod 0555 "$work/exec-init"
+  stage=remedy-syntax
+  bash -n "$work/exec-init"
+  # Replace the outer shell at the same boundary; the image entrypoint remains bash -c.
+  rehearse remedy "$candidate_ref" 'exec /home/springboot/init.sh start'
+fi
