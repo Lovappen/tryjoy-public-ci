@@ -114,10 +114,30 @@ stage=base-files
 jar="$module-1.18.0-SNAPSHOT.jar"
 timeout 2m docker cp -a "$container:/home/webapps/$module/$jar" - >service.tar
 
-stage=official-fastjson
-curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 \
-  https://repo.maven.apache.org/maven2/com/alibaba/fastjson/1.2.84/fastjson-1.2.84.jar -o fastjson.jar
-printf '%s  fastjson.jar\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d | sha256sum --check --status
+stage=official-fastjson-fetch
+maven_path=maven2/com/alibaba/fastjson/1.2.84/fastjson-1.2.84.jar
+downloaded=false
+for host in repo.maven.apache.org repo1.maven.org; do
+  if curl --disable --fail --silent --show-error --location --max-redirs 2 \
+    --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 20 \
+    --retry 2 --retry-connrefused --retry-max-time 35 --max-filesize 2097152 \
+    "https://$host/$maven_path" --output fastjson.jar.part; then
+    downloaded=true
+    break
+  else
+    case "$?" in
+      22) category=HTTP ;;
+      35|51|53|54|58|59|60|66|77|80|82|83|90|91) category=TLS ;;
+      *) category=FETCH ;;
+    esac
+    printf 'STATUS: Maven Central download failed (%s)\n' "$category" >&3
+    rm -f -- fastjson.jar.part
+  fi
+done
+[[ "$downloaded" == true ]]
+stage=official-fastjson-checksum
+printf '%s  fastjson.jar.part\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d | sha256sum --check --status
+mv -- fastjson.jar.part fastjson.jar
 stage=overlay-verification
 timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar" 3>&3
 printf 'PASS: verified %s overlay from Fastjson 1.2.83 to 1.2.84\n' "$scope_label" >&3
