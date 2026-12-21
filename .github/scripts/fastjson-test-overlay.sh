@@ -115,17 +115,21 @@ require_unused_tag() {
 }
 
 if [[ "$PUBLISH" == true ]]; then
+  stage=publish-client-config
+  timeout 15s ./regctl registry set "$REGISTRY" --blob-chunk 8388608
   stage=unique-tag
   require_unused_tag
   for part in config.json layer.tar.gz; do
     stage="upload-$part"
     checksum=$(sha256sum <"$part")
     digest="sha256:${checksum%% *}"
+    printf 'STATUS: %s started\n' "$stage" >&3
     uploaded=$(timeout --kill-after=5s 12m ./regctl blob put "$repository" --digest "$digest" <"$part")
     [[ "$uploaded" == "$digest" ]]
     readback=$(timeout 60s ./regctl blob head "$repository" "$digest" --format \
       '{{index .RawHeaders "Docker-Content-Digest" 0}} {{index .RawHeaders "Content-Length" 0}}')
     [[ "$readback" == "$digest $(stat -c %s -- "$part")" ]]
+    printf 'PASS: %s verified\n' "$stage" >&3
   done
   stage=publish
   media_type=application/vnd.docker.distribution.manifest.v2+json
