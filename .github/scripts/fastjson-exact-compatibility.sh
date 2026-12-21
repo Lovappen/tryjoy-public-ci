@@ -12,6 +12,7 @@ candidate_run=$(jq -er '.inputs.candidate_run | strings' "$GITHUB_EVENT_PATH")
 [[ "$base" =~ ^sha256:[0-9a-f]{64}$ && "$candidate" =~ ^sha256:[0-9a-f]{64}$ && "$base" != "$candidate" ]]
 [[ "$candidate_run" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ ]]
 repository_service="$SERVICE"
+fixture_service="$SERVICE"
 version=1.18.0-SNAPSHOT
 candidate_tag="prod-fastjson-candidate-1.2.84-$candidate_run"
 case "$SERVICE" in
@@ -20,6 +21,12 @@ case "$SERVICE" in
   activity) approved=60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f; module=tryfun-activity-server ;;
   chatbot)
     approved=73f01acc7b74c8ed6c87ce6d1f853fb8c12cf2a01174c5531563b8e38e362f4c
+    module=tryfun-chatbot-server
+    ;;
+  prod-chatbot)
+    approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a
+    repository_service=chatbot
+    fixture_service=chatbot
     module=tryfun-chatbot-server
     ;;
   admin)
@@ -138,7 +145,7 @@ exercise() {
       /usr/local/openjdk-8/bin/javac -encoding UTF-8 -d /tmp -cp "/assay/$1.jar" /assay/FastjsonCompatibility.java
       /usr/local/openjdk-8/bin/java -Xmx96m -Duser.timezone=UTC -Dfile.encoding=UTF-8 \
         -cp "/tmp:/assay/$1.jar" FastjsonCompatibility "$1" "$2" "$3" "$4" "$5"
-    ' fixture "$label" "$mode" "$SERVICE" "$input" "$output")
+    ' fixture "$label" "$mode" "$fixture_service" "$input" "$output")
   timeout --kill-after=5s 50s docker start --attach "$container"
   timeout --kill-after=2s 15s docker inspect --format '{{json .State}}' "$container" |
     jq -e '.ExitCode == 0 and .OOMKilled == false and .Error == ""'
