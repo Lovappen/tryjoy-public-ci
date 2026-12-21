@@ -1,0 +1,43 @@
+name: Fastjson production candidate artifact
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        type: choice
+        required: true
+        options: [app, game, activity]
+      base_digest:
+        type: string
+        required: true
+      private_relay:
+        type: choice
+        options: [measure, publish]
+        default: measure
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastjson-prod-candidate-${{ inputs.service }}${{ inputs.private_relay == 'measure' && '-measure' || '' }}
+
+jobs:
+  overlay:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify and optionally publish a private candidate capsule
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          SERVICE: ${{ inputs.service }}
+          FASTJSON_SCOPE: prod-candidate
+          PUBLISH: 'false'
+          PRIVATE_RELAY: ${{ inputs.private_relay }}
+          REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/fastjson-test-overlay.sh

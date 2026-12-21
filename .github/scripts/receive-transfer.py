@@ -19,6 +19,11 @@ import time
 import zipfile
 
 HOST = "ccr.ccs.tencentyun.com"
+PROD_CANDIDATE_BASE_HASHES = {
+    "meta-app": "2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4",
+    "meta-game": "4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec",
+    "meta-activity": "60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f",
+}
 BASE = "sha256:9755435e36208d67f4c2ffb931a36e73a41251ab21ff9da9d48d483ea9998299"
 REGCTL_SHA256 = "5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4"
 MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
@@ -530,7 +535,8 @@ def execution_context(mode, run_id):
 
 def run(stage, args, config_path):
     base = BASE
-    app = args[:1] == ["--app-base"]
+    prod_candidate = args[:1] == ["--prod-candidate"]
+    app = prod_candidate or args[:1] == ["--app-base"]
     if app:
         require(len(args) == 9 and matches(DIGEST, args[1]), "DIGEST_FORMAT")
         base = args[1]
@@ -542,7 +548,13 @@ def run(stage, args, config_path):
     require(matches(r"[0-9]{1,30}", run_id) and matches(r"[0-9a-f]{40}", source_sha))
     require(all(matches(DIGEST, digest) for digest in (capsule_digest, target_digest, transport_digest)),
             "DIGEST_FORMAT")
-    tag = ("hotfix-{}-{}-1" if app else "test-{}-{}").format(source_sha, run_id)
+    if prod_candidate:
+        service = repo.removeprefix(HOST + "/tryjoy/")
+        expected = PROD_CANDIDATE_BASE_HASHES.get(service)
+        require(expected and hmac.compare_digest(hashlib.sha256(base.encode("ascii")).hexdigest(), expected))
+        tag = f"prod-fastjson-candidate-1.2.84-{run_id}"
+    else:
+        tag = ("hotfix-{}-{}-1" if app else "test-{}-{}").format(source_sha, run_id)
     stage("CONTEXT")
     execution_context(mode, run_id)
     registry = Registry(repo, config_path)
