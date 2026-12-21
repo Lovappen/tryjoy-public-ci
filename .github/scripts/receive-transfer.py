@@ -549,7 +549,9 @@ def run(stage, args, config_path):
     require(all(matches(DIGEST, digest) for digest in (capsule_digest, target_digest, transport_digest)),
             "DIGEST_FORMAT")
     if prod_candidate:
-        service = repo.removeprefix(HOST + "/tryjoy/")
+        namespace = HOST + "/tryjoy/"
+        require(repo.startswith(namespace))
+        service = repo[len(namespace):]
         expected = PROD_CANDIDATE_BASE_HASHES.get(service)
         require(expected and hmac.compare_digest(hashlib.sha256(base.encode("ascii")).hexdigest(), expected))
         tag = f"prod-fastjson-candidate-1.2.84-{run_id}"

@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+exec 3>&1
+stage=guard
+trap 'printf "RESULT: INVALID stage=%s\n" "$stage" >&3' ERR
+exec >/dev/null 2>&1
+[[ -z "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]
+[[ "$RUNNER_ENVIRONMENT" == github-hosted && "$REGISTRY" == ccr.ccs.tencentyun.com ]]
+base=$(jq -er '.inputs.base_digest | strings' "$GITHUB_EVENT_PATH")
+candidate=$(jq -er '.inputs.candidate_digest | strings' "$GITHUB_EVENT_PATH")
+candidate_run=$(jq -er '.inputs.candidate_run | strings' "$GITHUB_EVENT_PATH")
+[[ "$base" =~ ^sha256:[0-9a-f]{64}$ && "$candidate" =~ ^sha256:[0-9a-f]{64}$ && "$base" != "$candidate" ]]
+[[ "$candidate_run" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ ]]
+case "$SERVICE" in
+  app) approved=2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4; module=tryfun-app ;;
+  game) approved=4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec; module=tryfun-game-server ;;
+  activity) approved=60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f; module=tryfun-activity-server ;;
+  *) false ;;
+esac
+printf %s "$base" | sha256sum | awk '{print $1}' | grep -Fxq "$approved"
+repo="$REGISTRY/tryjoy/meta-$SERVICE"
+base_ref="$repo@$base"
+candidate_ref="$repo@$candidate"
+tag="$repo:prod-fastjson-candidate-1.2.84-$candidate_run"
+java=/usr/local/openjdk-8/bin/java
+jar="/home/webapps/$module/$module-1.18.0-SNAPSHOT.jar"
+marker="/tmp/fastjson-signal-$GITHUB_RUN_ID"
+
+umask 077
+work=$(mktemp -d "$RUNNER_TEMP/fastjson-launcher.XXXXXX")
+export DOCKER_CONFIG="$work/docker"
+mkdir "$DOCKER_CONFIG"
+container=
+cleanup() {
+  if [[ -n "$container" ]]; then
+    timeout --kill-after=2s 15s docker rm --force "$container" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+stage=registry-client
+export REGCTL_CONFIG="$work/regctl.json"
+printf '{}\n' >"$REGCTL_CONFIG"
+curl --disable --fail --silent --show-error --location --max-redirs 2 \
+  --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+  https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 --output "$work/regctl"
+printf '%s  %s\n' 5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4 "$work/regctl" |
+  sha256sum --check --status
+chmod 0500 "$work/regctl"
+
+stage=login
+printf '%s\n' "$REGISTRY_TOKEN" |
+  timeout --kill-after=2s 45s env -u REGISTRY_TOKEN docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+unset REGISTRY_TOKEN
+stage=base-pull
+timeout --kill-after=5s 4m docker pull --platform linux/amd64 "$base_ref"
+stage=candidate-tag
+timeout --kill-after=5s 60s "$work/regctl" manifest get "$tag" --format raw-body >"$work/candidate-manifest"
+printf '%s  %s\n' "${candidate#sha256:}" "$work/candidate-manifest" | sha256sum --check --status
+stage=candidate-pull
+timeout --kill-after=5s 4m docker pull --platform linux/amd64 "$candidate_ref"
+stage=image-identity
+timeout --kill-after=2s 15s docker image inspect "$base_ref" "$candidate_ref" |
+  jq -e --arg base "$base_ref" --arg candidate "$candidate_ref" '
+    length == 2 and
+    (.[0].RepoDigests | index($base) != null) and
+    (.[1].RepoDigests | index($candidate) != null) and
+    all(.[]; .Os == "linux" and .Architecture == "amd64" and
+        (.Config.Volumes // {} | length) == 0 and
+        (.Config.Env | map(select(startswith("JAVA_HOME="))) == ["JAVA_HOME=/usr/local/openjdk-8"]) and
+        (.Config.Env | map(select(startswith("PATH="))) | length == 1 and
+             (.[0] | startswith("PATH=/usr/local/openjdk-8/bin:")))) and
+    .[0].Config == .[1].Config and
+    .[0].RootFS.Layers == .[1].RootFS.Layers[:-1]
+  '
+
+stage=fixture
+# Only a java -jar invocation for the selected app can make the shim ready.
+cat >"$work/java" <<SHIM
+#!/bin/sh
+while [ "\$#" -ge 2 ]; do
+  if [ "\$1" = -jar ] && [ -f "\$2" ] && [ -f "$jar" ] &&
+     [ "\$(readlink -f -- "\$2")" = "$jar" ]; then
+    trap 'printf TERM >"$marker.term"; exit 0' TERM
+    printf '%s\n' "\$\$" >"$marker.ready"
+    while :; do
+      sleep 1 &
+      wait \$!
+    done
+  fi
+  shift
+done
+exit 64
+SHIM
+chmod 0555 "$work/java"
+
+read_marker() {
+  local kind=$1
+  rm -f -- "$work/$kind"
+  timeout --kill-after=1s 3s docker cp "$container:$marker.$kind" "$work/$kind" &&
+    [[ -f "$work/$kind" && ! -L "$work/$kind" && $(wc -c <"$work/$kind") -le 12 ]]
+}
+
+rehearse() {
+  local label=$1 pid state signal_observed=false
+  shift
+  local -a limits=(--network none --memory 256m --memory-swap 256m --cpus 1 --pids-limit 64
+    --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no
+    --mount "type=bind,src=$work/java,dst=$java,readonly")
+  stage="$label-create"
+  container=$(timeout --kill-after=2s 30s docker create "${limits[@]}" "$@")
+  if [[ "$label" != control ]]; then
+    stage="$label-launcher"
+    timeout --kill-after=2s 10s docker cp "$container:/home/springboot/init.sh" "$work/$label-init"
+    [[ -f "$work/$label-init" && ! -L "$work/$label-init" ]]
+    if [[ "$label" == candidate ]]; then
+      cmp -- "$work/original-init" "$work/candidate-init"
+    fi
+  fi
+  stage="$label-start"
+  timeout --kill-after=2s 20s docker start "$container"
+  stage="$label-shim-ready"
+  local deadline=$((SECONDS + 30))
+  while ! read_marker ready; do
+    [[ "$SECONDS" -lt "$deadline" ]]
+    [[ "$(timeout --kill-after=1s 3s docker inspect --format '{{.State.Running}}' "$container")" == true ]]
+    sleep 1
+  done
+  pid=$(cat "$work/ready")
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+  if [[ "$label" == control ]]; then
+    [[ "$pid" == 1 ]]
+  fi
+
+  stage="$label-term"
+  timeout --kill-after=2s 10s docker kill --signal TERM "$container"
+  deadline=$((SECONDS + 10))
+  while [[ "$SECONDS" -lt "$deadline" ]]; do
+    if read_marker term && [[ "$(cat "$work/term")" == TERM ]]; then
+      signal_observed=true
+      break
+    fi
+    sleep 1
+  done
+  stage="$label-final-state"
+  state=$(timeout --kill-after=1s 5s docker inspect --format '{{json .State}}' "$container")
+  jq -e '.OOMKilled == false and .Error == "" and (.Running | type == "boolean")' <<<"$state"
+  if [[ "$label" == control ]]; then
+    [[ "$signal_observed" == true ]]
+    printf 'RESULT: control TERM_RECEIVED\n' >&3
+  elif [[ "$signal_observed" == true ]]; then
+    printf 'RESULT: %s TERM_RECEIVED\n' "$label" >&3
+  elif [[ "$(jq -r .Running <<<"$state")" == true ]]; then
+    stage="$label-ready-readback"
+    read_marker ready
+    [[ "$(cat "$work/ready")" == "$pid" ]]
+    # An absent or unreadable TERM marker does not establish that TERM was lost.
+    printf 'RESULT: %s TERM_RECEIPT_UNKNOWN_RUNNING\n' "$label" >&3
+  else
+    printf 'RESULT: %s EXIT_WITHOUT_TERM_RECEIPT\n' "$label" >&3
+  fi
+  stage="$label-cleanup"
+  timeout --kill-after=2s 15s docker rm --force "$container"
+  container=
+}
+
+printf 'STATUS: Docker TERM delivery only\n' >&3
+rehearse control --entrypoint "$java" "$candidate_ref" -jar "$jar"
+rehearse original "$base_ref"
+rehearse candidate "$candidate_ref"
