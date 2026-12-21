@@ -1,0 +1,29 @@
+name: Isolated RocketMQ 4.9.7 smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' &&
+      github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise synthetic broker registration and message round-trip
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+        run: bash .github/scripts/isolated-rocketmq-smoke.sh
