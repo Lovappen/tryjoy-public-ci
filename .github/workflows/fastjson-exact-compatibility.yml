@@ -5,7 +5,7 @@ on:
       service:
         type: choice
         required: true
-        options: [app, game, activity]
+        options: [app, game, activity, chatbot, admin]
       base_digest:
         type: string
         required: true
@@ -15,6 +15,10 @@ on:
       candidate_run:
         type: string
         required: true
+      candidate_source_sha:
+        description: Verified TEST capsule source commit for Chatbot or Admin
+        type: string
+        required: false
 
 permissions:
   contents: read

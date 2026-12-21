@@ -11,18 +11,35 @@ candidate=$(jq -er '.inputs.candidate_digest | strings' "$GITHUB_EVENT_PATH")
 candidate_run=$(jq -er '.inputs.candidate_run | strings' "$GITHUB_EVENT_PATH")
 [[ "$base" =~ ^sha256:[0-9a-f]{64}$ && "$candidate" =~ ^sha256:[0-9a-f]{64}$ && "$base" != "$candidate" ]]
 [[ "$candidate_run" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ ]]
+repository_service="$SERVICE"
+version=1.18.0-SNAPSHOT
+candidate_tag="prod-fastjson-candidate-1.2.84-$candidate_run"
 case "$SERVICE" in
   app) approved=2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4; module=tryfun-app ;;
   game) approved=4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec; module=tryfun-game-server ;;
   activity) approved=60b40807192015f71ab4bd4d5334f5b723446fdcd4561793b0867eaaee9bcf9f; module=tryfun-activity-server ;;
+  chatbot)
+    approved=73f01acc7b74c8ed6c87ce6d1f853fb8c12cf2a01174c5531563b8e38e362f4c
+    module=tryfun-chatbot-server
+    ;;
+  admin)
+    approved=837a39834d0366b02aeb7901350687f13e89c9bf21588ef7aa9eb12f17d1dcba
+    module=tryfun-admin-server
+    repository_service=app
+    version=1.17.0-SNAPSHOT
+    ;;
   *) false ;;
 esac
+if [[ "$SERVICE" == chatbot || "$SERVICE" == admin ]]; then
+  candidate_source_sha=$(jq -er '.inputs.candidate_source_sha | strings' "$GITHUB_EVENT_PATH")
+  [[ "$candidate_source_sha" =~ ^[0-9a-f]{40}$ && ! "$candidate_source_sha" =~ ^0{40}$ ]]
+  candidate_tag="hotfix-$candidate_source_sha-$candidate_run-1"
+fi
 printf %s "$base" | sha256sum | awk '{print $1}' | grep -Fxq "$approved"
-repo="$REGISTRY/tryjoy/meta-$SERVICE"
+repo="$REGISTRY/tryjoy/meta-$repository_service"
 base_ref="$repo@$base"
 candidate_ref="$repo@$candidate"
-tag="$repo:prod-fastjson-candidate-1.2.84-$candidate_run"
-version=1.18.0-SNAPSHOT
+tag="$repo:$candidate_tag"
 jar="/home/webapps/$module/$module-$version.jar"
 
 umask 077

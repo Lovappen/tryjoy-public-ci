@@ -34,10 +34,22 @@ public final class FastjsonCompatibility {
     private static Event fixture(String service) {
         Event event = new Event();
         event.userId = 9007199254740993L;
-        event.event = service.equals("app") ? "app-session" :
-            service.equals("game") ? "game-progress" : "activity-progress";
+        switch (service) {
+            case "app": event.event = "app-session"; break;
+            case "game": event.event = "game-progress"; break;
+            case "activity": event.event = "activity-progress"; break;
+            case "chatbot": event.event = "conversation-message"; break;
+            case "admin": event.event = "configuration-entry"; break;
+            default: throw new IllegalArgumentException("Unexpected fixture service");
+        }
         event.occurredAt = new Date(1735689600123L);
-        event.tags = Arrays.asList("fixture", "测试", "line\nbreak");
+        if ("chatbot".equals(service)) {
+            event.tags = Arrays.asList("synthetic message", "你好", "line\nbreak");
+        } else if ("admin".equals(service)) {
+            event.tags = Arrays.asList("synthetic label", "配置", "section \"example\"");
+        } else {
+            event.tags = Arrays.asList("fixture", "测试", "line\nbreak");
+        }
         event.details = new Details();
         event.details.referenceId = Long.MAX_VALUE - 11;
         event.details.amount = new BigDecimal("1.250");
