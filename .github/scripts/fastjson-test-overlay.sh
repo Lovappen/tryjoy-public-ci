@@ -16,6 +16,8 @@ case "$SERVICE" in
 esac
 printf %s "$BASE_DIGEST" | sha256sum | awk '{print $1}' | grep -Fxq "$approved"
 [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+[[ "$PRIVATE_RELAY" == off || "$PRIVATE_RELAY" == measure || "$PRIVATE_RELAY" == publish ]]
+[[ "$PUBLISH" != true || "$PRIVATE_RELAY" == off ]]
 repository="$REGISTRY/tryjoy/meta-$SERVICE"
 baseline="$repository@$BASE_DIGEST"
 tag="$repository:test-fastjson-1.2.84-$GITHUB_RUN_ID"
@@ -83,7 +85,9 @@ stage=base-config-extract
 timeout --kill-after=5s 2m python3 "$scripts/fastjson-test-overlay.py" --extract-config "${config_digest#sha256:}"
 stage=base-config-digest
 printf '%s  base-config.json\n' "${config_digest#sha256:}" | sha256sum --check --status
-rm -- base-image.tar
+if [[ "$PRIVATE_RELAY" == off ]]; then
+  rm -- base-image.tar
+fi
 stage=base-docker-create
 container=$(read_base timeout --kill-after=5s 60s docker create --platform linux/amd64 "$baseline")
 # The container stays stopped. Copying as tar retains the existing file attributes.
@@ -114,12 +118,36 @@ require_unused_tag() {
     jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' <<<"$body" >/dev/null
 }
 
-if [[ "$PUBLISH" == true ]]; then
+media_type=application/vnd.docker.distribution.manifest.v2+json
+manifest=manifest.json
+parts=(config.json layer.tar.gz)
+if [[ "$PRIVATE_RELAY" != off ]]; then
+  stage=measure-private-capsule
+  timeout --kill-after=5s 10m python3 "$scripts/prepare-transfer.py" --verified-overlay \
+    "$BASE_DIGEST" "$GITHUB_RUN_ID" "$GITHUB_SHA" >receipt
+  mapfile -t lines <receipt
+  [[ "${#lines[@]}" == 2 && "${lines[0]}" =~ ^TRANSFER_READY\ capsule_bytes=[0-9]+\ layer_bytes=[0-9]+\ patch_bytes=[0-9]+$ &&
+     "${lines[1]}" =~ ^TARGET_DIGEST=(sha256:[0-9a-f]{64})$ ]]
+  target_digest="${BASH_REMATCH[1]}"
+  checksum=$(sha256sum <handoff.zip)
+  capsule_digest="sha256:${checksum%% *}"
+  printf 'PASS: bounded private relay capsule verified\n' >&3
+  if [[ "$PRIVATE_RELAY" == measure ]]; then
+    exit 0
+  fi
+  stage=private-capsule-transport
+  python3 "$scripts/wrap-transfer.py" "$media_type"
+  tag="$repository:test-fastjson-relay-$GITHUB_RUN_ID"
+  manifest=relay-manifest.json
+  parts=(relay-config.json relay-layer.tar.gz)
+fi
+
+if [[ "$PUBLISH" == true || "$PRIVATE_RELAY" == publish ]]; then
   stage=publish-client-config
   timeout 15s ./regctl registry set "$REGISTRY" --blob-chunk 8388608
   stage=unique-tag
   require_unused_tag
-  for part in config.json layer.tar.gz; do
+  for part in "${parts[@]}"; do
     stage="upload-$part"
     checksum=$(sha256sum <"$part")
     digest="sha256:${checksum%% *}"
@@ -132,16 +160,23 @@ if [[ "$PUBLISH" == true ]]; then
     printf 'PASS: %s verified\n' "$stage" >&3
   done
   stage=publish
-  media_type=application/vnd.docker.distribution.manifest.v2+json
-  checksum=$(sha256sum <manifest.json)
+  checksum=$(sha256sum <"$manifest")
   digest="sha256:${checksum%% *}"
   require_unused_tag
   uploaded=$(timeout 60s ./regctl manifest put "$tag" --content-type "$media_type" \
-    --format '{{.Manifest.GetDescriptor.Digest}}' <manifest.json)
+    --format '{{.Manifest.GetDescriptor.Digest}}' <"$manifest")
   [[ "$uploaded" == "$digest" ]]
   stage=readback
   timeout 60s ./regctl manifest get "$tag" --format raw-body >readback.json
-  cmp -- manifest.json readback.json
-  echo 'PASS: private TEST tag published and verified' >&3
-  # The operator retrieves the digest via authenticated registry readback for this run's tag.
+  cmp -- "$manifest" readback.json
+  if [[ "$PRIVATE_RELAY" == publish ]]; then
+    stage=verify-private-relay
+    export PATH="$work:$PATH"
+    timeout --kill-after=5s 10m python3 "$scripts/receive-transfer.py" --app-base "$BASE_DIGEST" \
+      --verify-only "$repository" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$capsule_digest" "$target_digest" "$digest" >verify
+    [[ "$(cat verify)" == "TRANSFER_OK mode=verify-only run_id=$GITHUB_RUN_ID source_sha=$GITHUB_SHA target_digest=$target_digest" ]]
+    echo 'PASS: private TEST relay capsule published and verified' >&3
+  else
+    echo 'PASS: private TEST tag published and verified' >&3
+  fi
 fi

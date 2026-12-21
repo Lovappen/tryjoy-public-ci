@@ -9,6 +9,10 @@ on:
       base_digest:
         type: string
         required: true
+      private_relay:
+        type: choice
+        options: ['off', measure, publish]
+        default: 'off'
       publish:
         type: boolean
         default: false
@@ -17,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fastjson-test-overlay-${{ inputs.service }}
+  group: fastjson-test-overlay-${{ inputs.service }}${{ inputs.private_relay == 'measure' && '-measure' || '' }}
 
 jobs:
   overlay:
@@ -34,6 +38,7 @@ jobs:
           RUN_DEBUG: ${{ runner.debug }}
           SERVICE: ${{ inputs.service }}
           PUBLISH: ${{ inputs.publish }}
+          PRIVATE_RELAY: ${{ inputs.private_relay }}
           REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
           REGISTRY_USER: ${{ vars.TCR_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}

@@ -129,6 +129,79 @@ def json_bytes(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("ascii")
 
 
+def delta(seed, target, patch, restored, reserved_bytes=0):
+    layer_digest, layer_size = file_identity(target)
+    run("zstd", "-q", "-T1", "--memory=1GB", f"--patch-from={seed}", target, "-o", patch)
+    patch_digest, patch_size = file_identity(patch)
+    require(reserved_bytes + patch_size < LIMIT)
+    run("zstd", "-q", "-d", "--memory=1GB", f"--patch-from={seed}", patch, "-o", restored)
+    require(file_identity(restored) == (layer_digest, layer_size))
+    with target.open("rb") as expected, restored.open("rb") as actual:
+        require(same_bytes(expected, actual))
+
+    return layer_size, patch_digest, patch_size
+
+
+def prepare_overlay(args):
+    """Package an already verified single-layer overlay from the hosted runner."""
+    base_digest, run_id, source_sha = args
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", base_digest))
+    require(re.fullmatch(r"[1-9][0-9]*", run_id) and len(run_id) <= 32)
+    require(re.fullmatch(r"[0-9a-f]{40}", source_sha))
+    base_bytes = Path("base-manifest.json").read_bytes()
+    require(len(base_bytes) <= LIMIT and digest_bytes(base_bytes) == base_digest)
+    base = json.loads(base_bytes)
+    manifest = json.loads(Path("manifest.json").read_bytes())
+    config = Path("config.json").read_bytes()
+    require(base["schemaVersion"] == 2 and base["mediaType"] == MANIFEST_TYPE)
+    require(manifest["schemaVersion"] == 2 and manifest["mediaType"] == MANIFEST_TYPE)
+    require(manifest["layers"][:-1] == base["layers"])
+    check_descriptor(base["config"], CONFIG_TYPE)
+    check_descriptor(manifest["config"], CONFIG_TYPE)
+    require(digest_bytes(config) == manifest["config"]["digest"] and len(config) == manifest["config"]["size"])
+    with tempfile.TemporaryDirectory(prefix=".transfer-", dir=".") as tmp:
+        work = Path(tmp)
+        raw = work / "base.tar"
+        seed = work / "seed.gz"
+        target = work / "target.gz"
+        patch = work / "patch.zst"
+        restored = work / "restored.gz"
+        with tarfile.open("base-image.tar", "r:") as archive:
+            base_config, layers, base_diff_ids = open_image(archive)
+            require(digest_bytes(base_config) == base["config"]["digest"]
+                    and len(base_config) == base["config"]["size"] and len(layers) == len(base["layers"]))
+            verified_layer(archive, layers[-1], base_diff_ids[-1], raw)
+        config_object = json.loads(config)
+        require(config_object["rootfs"]["diff_ids"][:-1] == base_diff_ids)
+        overlay = Path("layer.tar")
+        require(file_identity(overlay)[0] == config_object["rootfs"]["diff_ids"][-1])
+        compress(raw, seed)
+        raw.unlink()
+        compress(overlay, target)
+        layer_digest, layer_size = file_identity(target)
+        manifest["layers"][-1] = {"mediaType": LAYER_TYPE, "digest": layer_digest, "size": layer_size}
+        manifest_bytes = json_bytes(manifest)
+        manifest_digest = digest_bytes(manifest_bytes)
+        seed_digest, seed_size = file_identity(seed)
+        layer_size, patch_digest, patch_size = delta(seed, target, patch, restored)
+        metadata = json_bytes({
+            "version": 1, "run_id": run_id, "source_sha": source_sha, "base_digest": base_digest,
+            "base_layer_digest": base["layers"][-1]["digest"], "seed_digest": seed_digest,
+            "seed_size": seed_size, "manifest_digest": manifest_digest, "patch_digest": patch_digest,
+        })
+        capsule = work / "capsule.zip"
+        with zipfile.ZipFile(capsule, "x", compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
+            archive.writestr("metadata.json", metadata)
+            archive.writestr("manifest.json", manifest_bytes)
+            archive.writestr("config.json", config)
+            archive.write(patch, "patch.zst")
+        capsule_size = capsule.stat().st_size
+        require(capsule_size <= LIMIT)
+        os.link(capsule, "handoff.zip")
+    print(f"TRANSFER_READY capsule_bytes={capsule_size} layer_bytes={layer_size} patch_bytes={patch_size}")
+    print(f"TARGET_DIGEST={manifest_digest}")
+
+
 def prepare(args):
     stage = "INPUT"
     try:
@@ -206,14 +279,7 @@ def prepare(args):
                     stage = "CANDIDATE_IMAGE"
 
             stage = "PATCH"
-            layer_digest, layer_size = file_identity(target)
-            run("zstd", "-q", "-T1", "--memory=1GB", f"--patch-from={seed}", target, "-o", patch)
-            patch_digest, patch_size = file_identity(patch)
-            require(extra_size + patch_size < LIMIT)
-            run("zstd", "-q", "-d", "--memory=1GB", f"--patch-from={seed}", patch, "-o", restored)
-            require(file_identity(restored) == (layer_digest, layer_size))
-            with target.open("rb") as expected, restored.open("rb") as actual:
-                require(same_bytes(expected, actual))
+            layer_size, patch_digest, patch_size = delta(seed, target, patch, restored, extra_size)
 
             stage = "CAPSULE"
             manifest = json_bytes({
@@ -249,4 +315,11 @@ def prepare(args):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    sys.exit(prepare(sys.argv[1:]))
+    if sys.argv[1:2] == ["--verified-overlay"]:
+        try:
+            prepare_overlay(sys.argv[2:])
+        except Exception:
+            print("FAIL: TRANSFER_OVERLAY", file=sys.stderr)
+            sys.exit(1)
+    else:
+        sys.exit(prepare(sys.argv[1:]))
