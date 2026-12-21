@@ -15,6 +15,10 @@ on:
       candidate_run:
         type: string
         required: true
+      verify_chatbot_exec:
+        description: Also rehearse the opt-in Chatbot exec correction without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
