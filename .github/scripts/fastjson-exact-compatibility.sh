@@ -24,7 +24,8 @@ case "$SERVICE" in
     module=tryfun-chatbot-server
     ;;
   prod-chatbot)
-    approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a
+    # Reviewed revision 87 artifact from production build 50737311327.
+    approved=7464e6c588fdd557c94bc3b3cceaa9ead6383500fd2f64f2784296a883b1547a$'\n'2df4ae0897b1d2115b5ffcb4cc102733bcde492f88e759a812215a1818089890
     repository_service=chatbot
     fixture_service=chatbot
     module=tryfun-chatbot-server
