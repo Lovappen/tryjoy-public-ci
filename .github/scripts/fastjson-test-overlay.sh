@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+exec 3>&1
+stage=guard
+trap 'printf "::error::TEST overlay failed during %s\n" "$stage" >&3' ERR
+exec >/dev/null 2>&1
+[[ -z "${RUN_DEBUG}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]
+[[ "$RUNNER_ENVIRONMENT" == github-hosted && "$REGISTRY" == ccr.ccs.tencentyun.com ]]
+BASE_DIGEST=$(jq -er '.inputs.base_digest | strings' "$GITHUB_EVENT_PATH")
+[[ "$BASE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+case "$SERVICE" in
+  app) approved=4741ab1a2e25e6d35bd652557842115c0e302af89738140451e56e836ed34b9b; module=tryfun-app ;;
+  game) approved=a2b4074b41478384439072758800f54e15cd5dfa472d0c7972e923ec6c407fa0; module=tryfun-game-server ;;
+  activity) approved=3f2a6a99928fde1f48cdbb3b7e03aaf023a3ea94ab66c957ee6b7c5aa4b2f83c; module=tryfun-activity-server ;;
+  *) exit 1 ;;
+esac
+printf %s "$BASE_DIGEST" | sha256sum | awk '{print $1}' | grep -Fxq "$approved"
+[[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+repository="$REGISTRY/tryjoy/meta-$SERVICE"
+baseline="$repository@$BASE_DIGEST"
+tag="$repository:test-fastjson-1.2.84-$GITHUB_RUN_ID"
+scripts="$GITHUB_WORKSPACE/.github/scripts"
+umask 077
+work=$(mktemp -d "$RUNNER_TEMP/fastjson-test-overlay.XXXXXX")
+container=
+cleanup() {
+  if [[ -n "$container" ]]; then
+    timeout 30s docker rm "$container" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+cd "$work"
+export DOCKER_CONFIG="$work/docker"
+export REGCTL_CONFIG="$work/regctl.json"
+mkdir "$DOCKER_CONFIG"
+printf '{}\n' >"$REGCTL_CONFIG"
+
+stage=tool
+curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 \
+  https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 -o regctl
+printf '%s  regctl\n' 5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4 | sha256sum --check --status
+chmod 0500 regctl
+
+stage=login
+printf '%s\n' "$REGISTRY_TOKEN" | timeout 60s env -u REGISTRY_TOKEN docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+unset REGISTRY_TOKEN
+stage=immutable-base
+timeout 60s ./regctl manifest get "$baseline" --format raw-body >base-manifest.json
+printf '%s  base-manifest.json\n' "${BASE_DIGEST#sha256:}" | sha256sum --check --status
+config_digest=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' base-manifest.json)
+timeout 60s ./regctl blob get "$repository" "$config_digest" >base-config.json
+printf '%s  base-config.json\n' "${config_digest#sha256:}" | sha256sum --check --status
+timeout 5m docker pull --platform linux/amd64 "$baseline"
+container=$(timeout 60s docker create --platform linux/amd64 "$baseline")
+# The container stays stopped. Copying as tar retains the existing file attributes.
+stage=base-files
+jar="$module-1.18.0-SNAPSHOT.jar"
+timeout 2m docker cp -a "$container:/home/webapps/$module/$jar" - >service.tar
+
+stage=official-fastjson
+curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 90 \
+  https://repo.maven.apache.org/maven2/com/alibaba/fastjson/1.2.84/fastjson-1.2.84.jar -o fastjson.jar
+printf '%s  fastjson.jar\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d | sha256sum --check --status
+stage=overlay-verification
+timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar"
+echo 'PASS: verified TEST overlay from Fastjson 1.2.83 to 1.2.84' >&3
+
+require_unused_tag() {
+  local response status=0 prefix body
+  response=$(timeout 60s ./regctl --verbosity error manifest head "$tag" --require-digest 2>&1) || status=$?
+  [[ "$status" == 1 ]] || return 1
+  prefix="failed to request manifest head $tag: "
+  if [[ "$response" == "${prefix}not found [http 404]" ]]; then
+    return 0
+  fi
+  prefix+="request failed: not found [http 404]:"
+  [[ "$response" == "$prefix"* ]] || return 1
+  body="${response#"$prefix"}"
+  [[ -z "${body//[[:space:]]/}" ]] ||
+    jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' <<<"$body" >/dev/null
+}
+
+if [[ "$PUBLISH" == true ]]; then
+  stage=unique-tag
+  require_unused_tag
+  for part in config.json layer.tar.gz; do
+    stage="upload-$part"
+    checksum=$(sha256sum <"$part")
+    digest="sha256:${checksum%% *}"
+    uploaded=$(timeout --kill-after=5s 12m ./regctl blob put "$repository" --digest "$digest" <"$part")
+    [[ "$uploaded" == "$digest" ]]
+    readback=$(timeout 60s ./regctl blob head "$repository" "$digest" --format \
+      '{{index .RawHeaders "Docker-Content-Digest" 0}} {{index .RawHeaders "Content-Length" 0}}')
+    [[ "$readback" == "$digest $(stat -c %s -- "$part")" ]]
+  done
+  stage=publish
+  media_type=application/vnd.docker.distribution.manifest.v2+json
+  checksum=$(sha256sum <manifest.json)
+  digest="sha256:${checksum%% *}"
+  require_unused_tag
+  uploaded=$(timeout 60s ./regctl manifest put "$tag" --content-type "$media_type" \
+    --format '{{.Manifest.GetDescriptor.Digest}}' <manifest.json)
+  [[ "$uploaded" == "$digest" ]]
+  stage=readback
+  timeout 60s ./regctl manifest get "$tag" --format raw-body >readback.json
+  cmp -- manifest.json readback.json
+  echo 'PASS: private TEST tag published and verified' >&3
+  # The operator retrieves the digest via authenticated registry readback for this run's tag.
+fi
