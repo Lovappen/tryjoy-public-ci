@@ -23,7 +23,8 @@ base_ref="$repo@$base"
 candidate_ref="$repo@$candidate"
 tag="$repo:prod-fastjson-candidate-1.2.84-$candidate_run"
 java=/usr/local/openjdk-8/bin/java
-jar="/home/webapps/$module/$module-1.18.0-SNAPSHOT.jar"
+version=1.18.0-SNAPSHOT
+jar="/home/webapps/$module/$module-$version.jar"
 marker="/tmp/fastjson-signal-$GITHUB_RUN_ID"
 
 umask 077
@@ -107,6 +108,8 @@ rehearse() {
   shift
   local -a limits=(--network none --memory 256m --memory-swap 256m --cpus 1 --pids-limit 64
     --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no
+    --env "SERVICE_CODE=$module" --env "SERVICE_VERSION=$version"
+    --env ENV=release --env SPRING_PROFILES_ACTIVE=release
     --mount "type=bind,src=$work/java,dst=$java,readonly")
   stage="$label-create"
   container=$(timeout --kill-after=2s 30s docker create "${limits[@]}" "$@")
