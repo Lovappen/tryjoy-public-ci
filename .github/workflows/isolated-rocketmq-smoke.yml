@@ -1,4 +1,4 @@
-name: Isolated RocketMQ 4.9.7 smoke
+name: Isolated RocketMQ 4.9.4 to 4.9.7 upgrade
 
 on:
   workflow_dispatch:
@@ -17,12 +17,12 @@ jobs:
       github.triggering_actor == 'LincolnTryJoy' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Exercise synthetic broker registration and message round-trip
+      - name: Exercise synthetic RocketMQ store recovery and message round-trip
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           RUN_DEBUG: ${{ runner.debug }}
