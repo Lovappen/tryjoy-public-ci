@@ -517,6 +517,10 @@ jobs:
               ChatbotTurnManagerMapperJdbcReliabilityTest
               DifySseDrainCompatibilityTest
             )
+            if [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
+                        -name MissionHistoryProductionActivationTest.java -print -quit)" ]]; then
+              compat_tests+=(MissionHistoryProductionActivationTest)
+            fi
             tests+=("${compat_tests[@]}")
           fi
           broker_args=()
