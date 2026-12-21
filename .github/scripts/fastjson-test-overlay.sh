@@ -75,12 +75,15 @@ stage=base-manifest-digest
 printf '%s  base-manifest.json\n' "${BASE_DIGEST#sha256:}" | sha256sum --check --status
 stage=base-config-descriptor
 config_digest=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' base-manifest.json)
-stage=base-config-read
-read_base timeout --kill-after=5s 60s ./regctl blob get "$repository" "$config_digest" --format raw-body >base-config.json
-stage=base-config-digest
-printf '%s  base-config.json\n' "${config_digest#sha256:}" | sha256sum --check --status
 stage=base-docker-pull
 read_base timeout --kill-after=5s 5m docker pull --platform linux/amd64 "$baseline"
+stage=base-docker-save
+read_base timeout --kill-after=5s 5m docker image save --output base-image.tar "$baseline"
+stage=base-config-extract
+timeout --kill-after=5s 2m python3 "$scripts/fastjson-test-overlay.py" --extract-config "${config_digest#sha256:}"
+stage=base-config-digest
+printf '%s  base-config.json\n' "${config_digest#sha256:}" | sha256sum --check --status
+rm -- base-image.tar
 stage=base-docker-create
 container=$(read_base timeout --kill-after=5s 60s docker create --platform linux/amd64 "$baseline")
 # The container stays stopped. Copying as tar retains the existing file attributes.
@@ -93,7 +96,7 @@ curl --disable -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 1
   https://repo.maven.apache.org/maven2/com/alibaba/fastjson/1.2.84/fastjson-1.2.84.jar -o fastjson.jar
 printf '%s  fastjson.jar\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d | sha256sum --check --status
 stage=overlay-verification
-timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar"
+timeout 6m python3 "$scripts/fastjson-test-overlay.py" "$module" "$jar" 3>&3
 echo 'PASS: verified TEST overlay from Fastjson 1.2.83 to 1.2.84' >&3
 
 require_unused_tag() {

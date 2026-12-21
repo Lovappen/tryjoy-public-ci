@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -14,9 +15,13 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 
+class VerificationFailure(ValueError):
+    pass
+
+
 def require(condition, reason):
     if not condition:
-        raise ValueError(reason)
+        raise VerificationFailure(reason)
 
 
 def sha(stream):
@@ -135,6 +140,30 @@ def prepare_layer(module, jar):
     return raw_digest
 
 
+def extract_saved_config(digest):
+    require(re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid config digest syntax")
+    expected_files = {f"blobs/sha256/{digest}", f"{digest}.json"}
+    with tarfile.open("base-image.tar", "r:") as archive:
+        candidates = []
+        inventories = []
+        for entry in archive:
+            if entry.name in expected_files:
+                candidates.append(entry)
+            elif entry.name == "manifest.json":
+                inventories.append(entry)
+        require(len(inventories) == 1 and inventories[0].isfile()
+                and 0 < inventories[0].size <= 1024 * 1024, "Unsupported Docker archive manifest")
+        require(len(candidates) == 1 and candidates[0].isfile()
+                and 0 < candidates[0].size <= 2 * 1024 * 1024, "Unsupported Docker archive config")
+        with archive.extractfile(inventories[0]) as stream:
+            images = json.load(stream)
+        require(isinstance(images, list) and len(images) == 1 and isinstance(images[0], dict)
+                and images[0].get("Config") == candidates[0].name,
+                "Docker archive does not identify the expected config")
+        with archive.extractfile(candidates[0]) as stream:
+            Path("base-config.json").write_bytes(stream.read())
+
+
 def prepare_image(module, jar):
     config_type = "application/vnd.docker.container.image.v1+json"
     layer_type = "application/vnd.docker.image.rootfs.diff.tar.gzip"
@@ -163,4 +192,13 @@ def prepare_image(module, jar):
 
 
 if __name__ == "__main__":
-    prepare_image(*sys.argv[1:])
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == "--extract-config":
+            extract_saved_config(sys.argv[2])
+        else:
+            prepare_image(*sys.argv[1:])
+    except VerificationFailure as failure:
+        # Only locally defined verification messages are emitted to the public job log.
+        with os.fdopen(3, "w", closefd=False) as diagnostic:
+            print(f"STATUS: {failure}", file=diagnostic)
+        sys.exit(1)
