@@ -1,0 +1,56 @@
+name: FunHub TestFlight handoff
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        required: true
+        options: [profiles, reserve, commit, status]
+      size:
+        type: string
+        default: '0'
+      sha256:
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: funhub-testflight
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      vars.ACTIONS_STEP_DEBUG != 'true' &&
+      vars.ACTIONS_RUNNER_DEBUG != 'true'
+    environment: production-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/mobile
+      - name: Check execution environment
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -z "${RUNNER_DEBUG:-}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}"
+          /usr/bin/python3 -I -c 'import cryptography'
+      - name: Prepare pinned App Store profiles or manage the verified upload
+        env:
+          OPERATION: ${{ inputs.operation }}
+          FILE_SIZE: ${{ inputs.size }}
+          SHA256: ${{ inputs.sha256 }}
+          APP_STORE_CN_JSON_B64: ${{ secrets.APP_STORE_CN_JSON_B64 }}
+        run: /usr/bin/python3 -I scripts/mobile/funhub_store.py
+      - if: always() && runner.environment == 'github-hosted'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-response
+          path: ${{ runner.temp }}/response.enc
+          if-no-files-found: error
+          retention-days: 1
+
