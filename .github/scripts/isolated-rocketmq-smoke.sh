@@ -144,9 +144,11 @@ start() {
             lib=/home/rocketmq/rocketmq-4.9.7/lib
             classpath=$(printf "%s\n" "$args" | awk "/^(-cp|-classpath|--class-path)$/ {getline; print; exit}")
             actual_lib=$(readlink -f "$lib")
+            process_dir=$(readlink "${path%/cmdline}/cwd") || exit 22
             printf "%s\n" "$classpath" | tr ":" "\n" | (
               found=false
               while IFS= read -r entry; do
+                case "$entry" in "") continue ;; /*) ;; *) entry="$process_dir/$entry" ;; esac
                 case "${entry##*/}" in
                   "*"|fastjson-1.2.84.jar)
                     parent=$(readlink -f "${entry%/*}" 2>/dev/null) || continue
@@ -156,7 +158,13 @@ start() {
                 esac
               done
               test "$found" = true
-            ) || exit 22
+            ) || {
+              found=false
+              for fd in "${path%/cmdline}"/fd/*; do
+                if test "$fd" -ef "$lib/fastjson-1.2.84.jar"; then found=true; break; fi
+              done
+              test "$found" = true || exit 22
+            }
             set -- "$lib"/fastjson*.jar
             test "$#" -eq 1 && test "$1" = "$lib/fastjson-1.2.84.jar" || exit 23
             printf "%s  %s\n" 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d "$1" |
