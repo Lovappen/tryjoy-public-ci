@@ -128,25 +128,40 @@ start() {
     stage=verify-patched-daemon-classpaths
     local container
     for container in "$namesrv" "$broker"; do
+      local role=broker
+      [[ "$container" != "$namesrv" ]] || role=nameserver
+      stage="verify-patched-$role"
+      local result=0
       # The container shell expands its own /proc paths and positional arguments.
       # shellcheck disable=SC2016
       timeout --kill-after=2s 15s docker exec "$container" sh -ceu '
         for path in /proc/[0-9]*/cmdline; do
+          executable=$(readlink "${path%/cmdline}/exe" 2>/dev/null) || continue
+          case "$executable" in */java) ;; *) continue ;; esac
           if tr "\000" "\n" <"$path" 2>/dev/null | grep -xE "org\.apache\.rocketmq\.(namesrv\.NamesrvStartup|broker\.BrokerStartup)" >/dev/null; then
             args=$(tr "\000" "\n" <"$path")
-            printf "%s\n" "$args" | grep -Fx -- "-Dfastjson.parser.safeMode=true" >/dev/null
+            printf "%s\n" "$args" | grep -Fx -- "-Dfastjson.parser.safeMode=true" >/dev/null || exit 21
             lib=/home/rocketmq/rocketmq-4.9.7/lib
-            printf "%s\n" "$args" | grep -E "/rocketmq-4\.9\.7(/bin/\.\.)?/lib/\*" >/dev/null
+            printf "%s\n" "$args" | grep -E "/rocketmq-4\.9\.7(/bin/\.\.)?/lib/\*" >/dev/null || exit 22
             set -- "$lib"/fastjson*.jar
-            test "$#" -eq 1
-            test "$1" = "$lib/fastjson-1.2.84.jar"
+            test "$#" -eq 1 && test "$1" = "$lib/fastjson-1.2.84.jar" || exit 23
             printf "%s  %s\n" 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d "$1" |
-              sha256sum --check --status
+              sha256sum --check --status || exit 24
             exit 0
           fi
         done
-        exit 1
-      '
+        exit 25
+      ' || result=$?
+      case "$result" in
+        0) ;;
+        21) stage+="-safemode-missing" ;;
+        22) stage+="-library-path-missing" ;;
+        23) stage+="-unexpected-jar-set" ;;
+        24) stage+="-jar-checksum" ;;
+        25) stage+="-java-process-missing" ;;
+        *) stage+="-probe-execution" ;;
+      esac
+      [[ "$result" == 0 ]]
     done
   fi
 }
