@@ -36,7 +36,7 @@ case "$1" in
     fi
     test -s "$work/app.$ext"
     if [[ "$PLATFORM" == ios ]]; then
-      app_plist="$(unzip -Z1 "$work/app.ipa" | awk '/^Payload\/[^/]+\.app\/Info\.plist$/')"
+      app_plist="$(unzip -Z1 "$work/app.ipa" | awk -F/ 'NF == 3 && $1 == "Payload" && $2 ~ /^.+[.]app$/ && $3 == "Info.plist"')"
       [[ -n "$app_plist" && "$app_plist" != *$'\n'* ]]
       unzip -p "$work/app.ipa" "$app_plist" > "$work/app-info.plist"
       sdk_name="$(plutil -extract DTSDKName raw -o - "$work/app-info.plist")"
