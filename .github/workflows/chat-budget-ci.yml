@@ -1048,7 +1048,7 @@ jobs:
           printf 'PASS: rev90 mission image verified base=%s candidate_config=%s jar_sha256=%s fastjson_sha256=%s\n' \
             "$REV90_BASE_IMAGE_DIGEST" "$candidate_config_digest" "$candidate_jar_hash" "$FASTJSON_SHA256"
 
-      - name: Publish verified rev90 mission image to private TCR
+      - name: Publish verified rev90 mission delta to private TCR
         if: ${{ inputs.publish_rev90_mission_image }}
         env:
           REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
@@ -1058,12 +1058,20 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          exec 3>&1
+          stage=guard
+          trap 'printf "FAIL: rev90 mission delta %s\n" "$stage" >&3' EXIT
+          exec >/dev/null 2>&1
           cd "$RUNNER_TEMP/chat-budget"
           [[ "$REGISTRY_HOST" == ccr.ccs.tencentyun.com ]]
           [[ "$IMAGE_REPOSITORY" == ccr.ccs.tencentyun.com/tryjoy/meta-chatbot ]]
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,29}$ && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$GITHUB_REPOSITORY" == Lovappen/tryjoy-public-ci ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$REV90_BASE_IMAGE_DIGEST" == sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92 ]]
+          [[ "$FASTJSON_MISSION_CHATBOT_SHA" == fc81045a2af018f69d6817b1b84b88f8cf271c28 ]]
           source_image="rev90-mission-image-verify:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          tag="mission-rev90-${FASTJSON_MISSION_CHATBOT_SHA}-${GITHUB_RUN_ID}"
+          tag="prod-mission-rev90-capsule-${FASTJSON_MISSION_CHATBOT_SHA}-${GITHUB_RUN_ID}"
           image="$IMAGE_REPOSITORY:$tag"
           work="$PWD/rev90-publish"
           mkdir -m 0700 "$work" "$work/docker"
@@ -1073,7 +1081,8 @@ jobs:
           cleanup() {
             rm -rf -- "$work"
           }
-          trap cleanup EXIT
+          trap 'status=$?; cleanup; if ((status)); then printf "FAIL: rev90 mission delta %s\n" "$stage" >&3; fi; exit "$status"' EXIT
+          stage=registry-setup
 
           candidate_config_digest=$(docker image inspect "$source_image" --format '{{.Id}}')
           [[ "$candidate_config_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -1102,17 +1111,30 @@ jobs:
             exit 1
           fi
 
-          # Reuse the registry's existing base descriptors. Export and upload only the verified top layer and config.
+          stage=ci-scripts
+          cd "$work"
+          git init --bare --quiet relay-ci.git
+          git --git-dir=relay-ci.git -c credential.helper= -c http.sslVerify=true \
+            -c http.followRedirects=false fetch --quiet --depth=1 --no-tags \
+            https://github.com/Lovappen/tryjoy-public-ci.git "$GITHUB_SHA"
+          [[ "$(git --git-dir=relay-ci.git rev-parse 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]]
+          for script in prepare-transfer.py wrap-transfer.py receive-transfer.py; do
+            git --git-dir=relay-ci.git show "$GITHUB_SHA:.github/scripts/$script" >"$script"
+            [[ -s "$script" ]]
+          done
+          rm -rf relay-ci.git
+          export PATH="$work:$PATH"
+
+          stage=base-and-candidate
           base_ref="$IMAGE_REPOSITORY@$REV90_BASE_IMAGE_DIGEST"
-          timeout --kill-after=5s 60s "$work/regctl" manifest get "$base_ref" --format raw-body \
-            >"$work/base.json" 2>"$work/registry-read.log"
-          printf '%s  %s\n' "${REV90_BASE_IMAGE_DIGEST#sha256:}" "$work/base.json" | sha256sum --check --status
-          base_config=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$work/base.json")
-          # Read the already verified local base. Registry blob redirects can contain signed URLs.
-          docker image inspect "$base_ref" --format '{{json .}}' >"$work/base-config.json"
+          timeout --kill-after=5s 60s regctl manifest get "$base_ref" --format raw-body >base-manifest.json
+          printf '%s  base-manifest.json\n' "${REV90_BASE_IMAGE_DIGEST#sha256:}" | sha256sum --check --status
+          base_config=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' base-manifest.json)
+          docker image inspect "$base_ref" --format '{{json .}}' >base-inspect.json
           jq -e --arg digest "$base_config" --arg ref "$base_ref" \
-            '.Id == $digest and (.RepoDigests | index($ref) != null)' "$work/base-config.json" >/dev/null
-          timeout --kill-after=5s 5m docker image save --output "$work/candidate.tar" "$source_image"
+            '.Id == $digest and (.RepoDigests | index($ref) != null)' base-inspect.json >/dev/null
+          timeout --kill-after=5s 5m docker image save --output base-image.tar "$base_ref"
+          timeout --kill-after=5s 5m docker image save --output candidate.tar "$source_image"
           python3 - "$work" "$candidate_config_digest" <<'PY'
           import gzip
           import hashlib
@@ -1124,13 +1146,11 @@ jobs:
 
           work = Path(sys.argv[1])
           candidate_config_digest = sys.argv[2]
-          base = json.loads((work / "base.json").read_bytes())
-          base_config = json.loads((work / "base-config.json").read_bytes())
+          base = json.loads((work / "base-manifest.json").read_bytes())
+          base_config = json.loads((work / "base-inspect.json").read_bytes())
           docker_type = "application/vnd.docker.distribution.manifest.v2+json"
-          oci_type = "application/vnd.oci.image.manifest.v1+json"
           layer_types = {
               docker_type: "application/vnd.docker.image.rootfs.diff.tar.gzip",
-              oci_type: "application/vnd.oci.image.layer.v1.tar+gzip",
           }
           if base["schemaVersion"] != 2 or base["mediaType"] not in layer_types:
               raise ValueError("Unexpected base manifest")
@@ -1147,9 +1167,8 @@ jobs:
               with path.open("rb") as handle:
                   return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
 
-          config_out = work / "candidate-config.json"
-          raw_out = work / "candidate-layer.tar"
-          layer_out = work / "candidate-layer.tar.gz"
+          config_out = work / "config.json"
+          raw_out = work / "layer.tar"
           with tarfile.open(work / "candidate.tar") as archive:
               with member(archive, "manifest.json") as handle:
                   entry, = json.load(handle)
@@ -1171,9 +1190,7 @@ jobs:
                       shutil.copyfileobj(handle, target)
           if digest(raw_out) != diff_ids[-1]:
               raise ValueError("Candidate layer DiffID mismatch")
-          with raw_out.open("rb") as source, layer_out.open("xb") as target:
-              with gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
-                  shutil.copyfileobj(source, compressed)
+          # prepare_overlay replaces this last descriptor after deterministic compression.
           base["config"] = {
               "mediaType": base["config"]["mediaType"],
               "digest": candidate_config_digest,
@@ -1181,67 +1198,98 @@ jobs:
           }
           base["layers"].append({
               "mediaType": layer_types[base["mediaType"]],
-              "digest": digest(layer_out),
-              "size": layer_out.stat().st_size,
+              "digest": digest(raw_out),
+              "size": raw_out.stat().st_size,
           })
           manifest = {key: base[key] for key in ("schemaVersion", "mediaType", "config", "layers")}
-          (work / "expected-manifest.json").write_bytes(json.dumps(manifest, separators=(",", ":")).encode())
+          (work / "manifest.json").write_bytes(json.dumps(manifest, separators=(",", ":")).encode())
           PY
 
-          for blob in "$work/candidate-config.json" "$work/candidate-layer.tar.gz"; do
+          stage=prepare
+          timeout --kill-after=5s 10m python3 prepare-transfer.py --verified-overlay "$REV90_BASE_IMAGE_DIGEST" \
+            "$GITHUB_RUN_ID" "$FASTJSON_MISSION_CHATBOT_SHA" >prepare.receipt
+          mapfile -t receipt <prepare.receipt
+          [[ "${#receipt[@]}" == 2 &&
+             "${receipt[0]}" =~ ^TRANSFER_READY\ capsule_bytes=[0-9]+\ layer_bytes=[0-9]+\ patch_bytes=[0-9]+$ &&
+             "${receipt[1]}" =~ ^TARGET_DIGEST=(sha256:[0-9a-f]{64})$ ]]
+          target_digest="${BASH_REMATCH[1]}"
+          python3 - "$candidate_config_digest" "$target_digest" <<'PY'
+          import hashlib
+          import json
+          import sys
+          import zipfile
+
+          def identity(data):
+              return "sha256:" + hashlib.sha256(data).hexdigest()
+
+          with zipfile.ZipFile("handoff.zip") as capsule:
+              manifest = capsule.read("manifest.json")
+              config = capsule.read("config.json")
+              if (identity(manifest) != sys.argv[2] or identity(config) != sys.argv[1]
+                      or json.loads(manifest)["config"]["digest"] != sys.argv[1]):
+                  raise ValueError("Transfer image identity mismatch")
+          PY
+          rm -f base-image.tar candidate.tar layer.tar
+          capsule_digest="sha256:$(sha256sum <handoff.zip | awk '{print $1}')"
+          media_type=application/vnd.docker.distribution.manifest.v2+json
+          timeout --kill-after=5s 2m python3 wrap-transfer.py "$media_type"
+          transport_digest="sha256:$(sha256sum <relay-manifest.json | awk '{print $1}')"
+
+          require_unused_tag() {
+            status=0
+            lookup=$(timeout --kill-after=5s 60s "$work/regctl" --verbosity error \
+              manifest head "$image" --require-digest 2>&1) || status=$?
+            prefix="failed to request manifest head $image: "
+            if [[ "$status" != 1 ]]; then
+              echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
+              exit 1
+            fi
+            if [[ "$lookup" != "${prefix}not found [http 404]" ]]; then
+              prefix+="request failed: not found [http 404]:"
+              if [[ "$lookup" != "$prefix"* ]]; then
+                echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
+                exit 1
+              fi
+              body="${lookup#"$prefix"}"
+              if [[ -n "${body//[[:space:]]/}" ]] &&
+                 ! jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' <<<"$body" >/dev/null; then
+                echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
+                exit 1
+              fi
+            fi
+
+          }
+          stage=transport-tag
+          require_unused_tag
+          timeout 15s regctl registry set "$REGISTRY_HOST" --blob-chunk 8388608
+          stage=transport-blobs
+          for blob in relay-config.json relay-layer.tar.gz; do
             blob_digest="sha256:$(sha256sum <"$blob" | awk '{print $1}')"
-            if ! uploaded=$(timeout --kill-after=5s 25m "$work/regctl" blob put "$IMAGE_REPOSITORY" \
-                 --digest "$blob_digest" <"$blob" 2>"$work/push.log") ||
-               [[ "$uploaded" != "$blob_digest" ]]; then
-              echo 'FAIL: rev90 mission TCR push' >&2
-              exit 1
-            fi
+            uploaded=$(timeout --kill-after=5s 12m regctl blob put "$IMAGE_REPOSITORY" \
+              --digest "$blob_digest" <"$blob")
+            [[ "$uploaded" == "$blob_digest" ]]
+            readback=$(timeout 60s regctl blob head "$IMAGE_REPOSITORY" "$blob_digest" --format \
+              '{{index .RawHeaders "Docker-Content-Digest" 0}} {{index .RawHeaders "Content-Length" 0}}')
+            [[ "$readback" == "$blob_digest $(stat -c %s -- "$blob")" ]]
           done
+          stage=transport-manifest
+          require_unused_tag
+          uploaded=$(timeout --kill-after=5s 60s regctl manifest put "$image" --content-type "$media_type" \
+            --format '{{.Manifest.GetDescriptor.Digest}}' <relay-manifest.json)
+          [[ "$uploaded" == "$transport_digest" ]]
+          timeout 60s regctl manifest get "$image" --format raw-body >tag-readback.json
+          timeout 60s regctl manifest get "$IMAGE_REPOSITORY@$transport_digest" --format raw-body >digest-readback.json
+          cmp -s -- relay-manifest.json tag-readback.json
+          cmp -s -- relay-manifest.json digest-readback.json
 
-          status=0
-          lookup=$(timeout --kill-after=5s 60s "$work/regctl" --verbosity error \
-            manifest head "$image" --require-digest 2>&1) || status=$?
-          prefix="failed to request manifest head $image: "
-          if [[ "$status" != 1 ]]; then
-            echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
-            exit 1
-          fi
-          if [[ "$lookup" != "${prefix}not found [http 404]" ]]; then
-            prefix+="request failed: not found [http 404]:"
-            if [[ "$lookup" != "$prefix"* ]]; then
-              echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
-              exit 1
-            fi
-            body="${lookup#"$prefix"}"
-            if [[ -n "${body//[[:space:]]/}" ]] &&
-               ! jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' <<<"$body" >/dev/null; then
-              echo 'FAIL: rev90 mission tag head check failed or tag already exists' >&2
-              exit 1
-            fi
-          fi
-
-          expected_digest="sha256:$(sha256sum <"$work/expected-manifest.json" | awk '{print $1}')"
-          media_type=$(jq -er '.mediaType' "$work/expected-manifest.json")
-          if ! uploaded=$(timeout --kill-after=5s 60s "$work/regctl" manifest put "$image" \
-               --content-type "$media_type" --format '{{.Manifest.GetDescriptor.Digest}}' <"$work/expected-manifest.json" 2>"$work/push.log") ||
-             [[ "$uploaded" != "$expected_digest" ]]; then
-            echo 'FAIL: rev90 mission TCR push' >&2
-            exit 1
-          fi
-          timeout --kill-after=5s 60s "$work/regctl" manifest get "$image" --format raw-body \
-            >"$work/manifest.json" 2>"$work/registry-read.log"
-          cmp -s -- "$work/expected-manifest.json" "$work/manifest.json"
-          jq -e --arg config "$candidate_config_digest" \
-            '.schemaVersion == 2 and .config.digest == $config and
-             (.layers | type == "array" and length > 0)' \
-            "$work/manifest.json" >/dev/null
-          manifest_digest="sha256:$(sha256sum <"$work/manifest.json" | awk '{print $1}')"
-          timeout --kill-after=5s 60s "$work/regctl" manifest get \
-            "$IMAGE_REPOSITORY@$manifest_digest" --format raw-body >"$work/immutable.json" 2>"$work/registry-read.log"
-          cmp -- "$work/manifest.json" "$work/immutable.json"
-          printf 'PASS: rev90 mission image published tag=%s manifest=%s config=%s source=%s base=%s\n' \
-            "$tag" "$manifest_digest" "$candidate_config_digest" \
-            "$FASTJSON_MISSION_CHATBOT_SHA" "$REV90_BASE_IMAGE_DIGEST"
+          stage=verify-only
+          timeout --kill-after=5s 10m python3 receive-transfer.py --prod-candidate "$REV90_BASE_IMAGE_DIGEST" \
+            --verify-only "$IMAGE_REPOSITORY" "$GITHUB_RUN_ID" "$FASTJSON_MISSION_CHATBOT_SHA" \
+            "$capsule_digest" "$target_digest" "$transport_digest" >verify.receipt
+          [[ "$(cat verify.receipt)" == "TRANSFER_OK mode=verify-only run_id=$GITHUB_RUN_ID source_sha=$FASTJSON_MISSION_CHATBOT_SHA target_digest=$target_digest" ]]
+          printf 'PASS: rev90 mission capsule published tag=%s manifest=%s capsule=%s target=%s config=%s source=%s base=%s\n' \
+            "$tag" "$transport_digest" "$capsule_digest" "$target_digest" "$candidate_config_digest" \
+            "$FASTJSON_MISSION_CHATBOT_SHA" "$REV90_BASE_IMAGE_DIGEST" >&3
 
       - name: Pull the private Java 8 base and build the TEST image
         if: ${{ (inputs.publish_test_image || inputs.measure_transfer || inputs.prepare_relay) && inputs.chatbot_sha == env.TEST_CHATBOT_SHA }}

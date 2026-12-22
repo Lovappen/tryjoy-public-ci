@@ -19,6 +19,8 @@ import time
 import zipfile
 
 HOST = "ccr.ccs.tencentyun.com"
+MISSION_REV90_BASE = "sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92"
+MISSION_REV90_SOURCE = "fc81045a2af018f69d6817b1b84b88f8cf271c28"
 PROD_CANDIDATE_BASE_HASHES = {
     "meta-app": ("2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4",),
     "meta-game": ("4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec",),
@@ -558,10 +560,14 @@ def run(stage, args, config_path):
         namespace = HOST + "/tryjoy/"
         require(repo.startswith(namespace))
         service = repo[len(namespace):]
-        expected = PROD_CANDIDATE_BASE_HASHES.get(service, ())
-        actual = hashlib.sha256(base.encode("ascii")).hexdigest()
-        require(any(hmac.compare_digest(actual, pin) for pin in expected))
-        tag = f"prod-fastjson-candidate-1.2.84-{run_id}"
+        if service == "meta-chatbot" and base == MISSION_REV90_BASE:
+            require(source_sha == MISSION_REV90_SOURCE)
+            tag = f"mission-rev90-{source_sha}-{run_id}"
+        else:
+            expected = PROD_CANDIDATE_BASE_HASHES.get(service, ())
+            actual = hashlib.sha256(base.encode("ascii")).hexdigest()
+            require(any(hmac.compare_digest(actual, pin) for pin in expected))
+            tag = f"prod-fastjson-candidate-1.2.84-{run_id}"
     else:
         tag = ("hotfix-{}-{}-1" if app else "test-{}-{}").format(source_sha, run_id)
     stage("CONTEXT")
