@@ -15,6 +15,7 @@ new_image=docker.io/apache/rocketmq@sha256:c0ffc9f5abd3ee8fb59682f9f2c84abba031f
 network="rocketmq-smoke-$GITHUB_RUN_ID"
 namesrv="$network-namesrv"
 broker="$network-broker"
+extractor="$network-extractor"
 broker_ip=172.29.250.10
 store="$network-store"
 topic=MiddlewareRehearsal
@@ -28,6 +29,7 @@ mkdir "$DOCKER_CONFIG"
 network_created=false
 store_created=false
 cleanup() {
+  timeout --kill-after=2s 15s docker rm --force --volumes "$extractor" || true
   if [[ "$network_created" == true ]]; then
     timeout --kill-after=2s 15s docker rm --force --volumes "$broker" "$namesrv" || true
     timeout --kill-after=2s 15s docker network rm "$network" || true
@@ -43,6 +45,29 @@ stage=pull-apache-images
 for image in "$old_image" "$new_image"; do
   timeout --kill-after=5s 2m docker pull --platform linux/amd64 "$image"
 done
+stage=pin-fastjson
+launch_root=/home/rocketmq/rocketmq-4.9.7
+new_lib="$work/rocketmq-4.9.7-lib"
+mkdir -m 0755 "$new_lib"
+timeout --kill-after=2s 20s docker create --name "$extractor" --network none \
+  --platform linux/amd64 --pull never "$new_image"
+timeout --kill-after=2s 30s docker cp "$extractor:$launch_root/lib/." "$new_lib"
+chmod 0755 "$new_lib"
+timeout --kill-after=2s 15s docker rm --volumes "$extractor"
+old_fastjson="$new_lib/fastjson-1.2.69_noneautotype.jar"
+new_fastjson="$new_lib/fastjson-1.2.84.jar"
+printf '%s  %s\n' 6d6a42c8a9861f74892ff282694f673683a2b69c7bb622afc46f0a74e8377a7a "$old_fastjson" |
+  sha256sum --check --status
+rm -- "$old_fastjson"
+curl --disable --fail --silent --show-error --proto '=https' \
+  --connect-timeout 10 --max-time 35 \
+  'https://repo.maven.apache.org/maven2/com/alibaba/fastjson/1.2.84/fastjson-1.2.84.jar' \
+  -o "$new_fastjson"
+printf '%s  %s\n' 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d "$new_fastjson" |
+  sha256sum --check --status
+fastjson_files=("$new_lib"/fastjson*.jar)
+[[ "${#fastjson_files[@]}" == 1 && "${fastjson_files[0]}" == "$new_fastjson" ]]
+chmod 0644 "$new_fastjson"
 stage=isolated-network
 timeout --kill-after=2s 15s docker network create --internal --subnet 172.29.250.0/24 "$network"
 network_created=true
@@ -74,15 +99,22 @@ timeout --kill-after=2s 20s docker run --rm --platform linux/amd64 --pull never 
 start() {
   local image=$1 version=$2
   module="/home/rocketmq/rocketmq-$version/bin"
+  local safe_mode='' patched_mount=()
+  admin_env=()
+  if [[ "$version" == 4.9.7 ]]; then
+    safe_mode=' -Dfastjson.parser.safeMode=true'
+    patched_mount=(--mount "type=bind,src=$new_lib,dst=$launch_root/lib,readonly")
+    admin_env=(--env "JAVA_OPT=$safe_mode")
+  fi
   stage="start-nameserver-$version"
   timeout --kill-after=2s 25s docker run --detach --name "$namesrv" "${limits[@]}" \
     --network-alias namesrv --memory 2g --memory-swap 2g \
-    --env 'JAVA_OPT_EXT=-Xms256m -Xmx256m -Xmn64m' \
+    --env "JAVA_OPT_EXT=-Xms256m -Xmx256m -Xmn64m$safe_mode" "${patched_mount[@]}" \
     --entrypoint sh "$image" "$module/mqnamesrv"
   stage="start-broker-$version"
   timeout --kill-after=2s 25s docker run --detach --name "$broker" "${limits[@]}" \
     --ip "$broker_ip" --memory 2g --memory-swap 2g \
-    --env 'JAVA_OPT_EXT=-Xms512m -Xmx512m' \
+    --env "JAVA_OPT_EXT=-Xms512m -Xmx512m$safe_mode" "${patched_mount[@]}" \
     --mount "type=bind,src=$work/broker.conf,dst=/tmp/rehearsal.conf,readonly" \
     --mount "$store_mount" --entrypoint sh "$image" "$module/mqbroker" \
     -n namesrv:9876 -c /tmp/rehearsal.conf
@@ -92,10 +124,35 @@ start() {
     [[ "$SECONDS" -lt "$deadline" ]]
     sleep 2
   done
+  if [[ "$version" == 4.9.7 ]]; then
+    stage=verify-patched-daemon-classpaths
+    local container
+    for container in "$namesrv" "$broker"; do
+      # The container shell expands its own /proc paths and positional arguments.
+      # shellcheck disable=SC2016
+      timeout --kill-after=2s 15s docker exec "$container" sh -ceu '
+        for path in /proc/[0-9]*/cmdline; do
+          if tr "\000" "\n" <"$path" 2>/dev/null | grep -xE "org\.apache\.rocketmq\.(namesrv\.NamesrvStartup|broker\.BrokerStartup)" >/dev/null; then
+            args=$(tr "\000" "\n" <"$path")
+            printf "%s\n" "$args" | grep -Fx -- "-Dfastjson.parser.safeMode=true" >/dev/null
+            lib=/home/rocketmq/rocketmq-4.9.7/lib
+            printf "%s\n" "$args" | grep -E "/rocketmq-4\.9\.7(/bin/\.\.)?/lib/\*" >/dev/null
+            set -- "$lib"/fastjson*.jar
+            test "$#" -eq 1
+            test "$1" = "$lib/fastjson-1.2.84.jar"
+            printf "%s  %s\n" 31ec9e36ea2f5304c466a72638344b21171e64483d783c3b71d8e4ab0e72733d "$1" |
+              sha256sum --check --status
+            exit 0
+          fi
+        done
+        exit 1
+      '
+    done
+  fi
 }
 
 admin() {
-  timeout --kill-after=2s 16s docker exec "$namesrv" sh "$module/mqadmin" "$@" -n namesrv:9876
+  timeout --kill-after=2s 16s docker exec "${admin_env[@]}" "$namesrv" sh "$module/mqadmin" "$@" -n namesrv:9876
 }
 
 send() {
@@ -115,6 +172,23 @@ receive() {
   done
 }
 
+stop() {
+  local image=$1 version=$2 status
+  stage="clean-stop-$version"
+  timeout --kill-after=2s 15s docker exec "$broker" test -f /store/abort
+  timeout --kill-after=2s 15s docker exec "$broker" sh "$module/mqshutdown" broker
+  status=$(timeout --kill-after=2s 60s docker wait "$broker")
+  [[ "$status" == 0 || "$status" == 143 ]]
+  timeout --kill-after=2s 15s docker inspect --format '{{json .State}}' "$broker" |
+    jq -e '.OOMKilled == false and .Error == "" and .Running == false'
+  timeout --kill-after=2s 15s docker run --rm --platform linux/amd64 --pull never \
+    --network none --cap-drop ALL --security-opt no-new-privileges --user 3000:3000 \
+    --mount "$store_mount,readonly" --entrypoint sh "$image" -ceu \
+    'test ! -e /store/abort && test -s /store/config/topics.json'
+  timeout --kill-after=2s 15s docker rm --volumes "$broker"
+  timeout --kill-after=2s 15s docker rm --force --volumes "$namesrv"
+}
+
 start "$old_image" 4.9.4
 stage=isolated-topic
 output=$(admin updateTopic -b "$broker_ip:10911" -t "$topic" -r 1 -w 1)
@@ -124,19 +198,7 @@ send "$before"
 stage=read-original
 receive 0 "$before"
 
-stage=clean-stop-original-broker
-timeout --kill-after=2s 15s docker exec "$broker" test -f /store/abort
-timeout --kill-after=2s 15s docker exec "$broker" sh "$module/mqshutdown" broker
-status=$(timeout --kill-after=2s 60s docker wait "$broker")
-[[ "$status" == 0 || "$status" == 143 ]]
-timeout --kill-after=2s 15s docker inspect --format '{{json .State}}' "$broker" |
-  jq -e '.OOMKilled == false and .Error == "" and .Running == false'
-timeout --kill-after=2s 15s docker run --rm --platform linux/amd64 --pull never \
-  --network none --cap-drop ALL --security-opt no-new-privileges --user 3000:3000 \
-  --mount "$store_mount,readonly" --entrypoint sh "$old_image" -ceu \
-  'test ! -e /store/abort && test -s /store/config/topics.json'
-timeout --kill-after=2s 15s docker rm --volumes "$broker"
-timeout --kill-after=2s 15s docker rm --force --volumes "$namesrv"
+stop "$old_image" 4.9.4
 
 start "$new_image" 4.9.7
 stage=read-original-after-upgrade
@@ -145,4 +207,9 @@ stage=write-upgraded
 send "$after"
 stage=read-upgraded
 receive 1 "$after"
-printf 'RESULT: PASS RocketMQ 4.9.4 to 4.9.7 retained the original message and accepted a new message\n' >&3
+stop "$new_image" 4.9.7
+start "$new_image" 4.9.7
+stage=read-both-after-patched-restart
+receive 0 "$before"
+receive 1 "$after"
+printf 'RESULT: PASS patched RocketMQ 4.9.7 SafeMode retained both synthetic messages after restart\n' >&3
