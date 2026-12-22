@@ -1,0 +1,74 @@
+name: Deliver verified iOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Approved full source commit SHA
+        required: true
+        type: string
+      ipa_sha256:
+        description: Approved package checksum after local verification
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  mobile:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      vars.ACTIONS_STEP_DEBUG != 'true' &&
+      vars.ACTIONS_RUNNER_DEBUG != 'true'
+    runs-on: macos-latest
+    environment: production-signing
+    timeout-minutes: 35
+    concurrency: mobile-appstore-delivery
+    env:
+      PLATFORM: ios
+      MODE: sign
+      SOURCE_REPOSITORY: ${{ vars.FUNAPP_SOURCE_REPOSITORY }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Checkout public orchestration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify execution policy
+        id: policy
+        env:
+          APPROVED_SHA: ${{ vars.FUNAPP_ONLINE_SHA }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          RUN_DEBUG: ${{ runner.debug }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/mobile/guard.sh
+
+      - name: Stage approved source on the runner
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: bash scripts/mobile/run-quiet.sh source-checkout bash scripts/mobile/prepare.sh source
+
+      - name: Stage verified local handoff from private storage
+        env:
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          APPROVED_HASH: ${{ vars.MOBILE_APPROVED_IPA_SHA256 }}
+          REQUESTED_HASH: ${{ inputs.ipa_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_HASH" =~ ^[a-f0-9]{64}$ && "$REQUESTED_HASH" == "$APPROVED_HASH" ]]
+          cd "$RUNNER_TEMP/mobile-ci"
+          gh release download "mobile-handoff-$SOURCE_SHA" -R "$SOURCE_REPOSITORY" -p app.ipa >/dev/null 2>&1
+          printf '%s  app.ipa\n' "$APPROVED_HASH" | shasum -a 256 -c -
+
+      - name: Validate App Store signing and upload to TestFlight
+        env:
+          APP_STORE_CN_JSON_B64: ${{ secrets.APP_STORE_CN_JSON_B64 }}
+        run: bash scripts/mobile/run-quiet.sh delivery bash "$RUNNER_TEMP/mobile-ci/source/tools/online/upload.sh"
+
+      - name: Destroy temporary build files and signing credentials
+        if: always()
+        run: bash scripts/mobile/run-quiet.sh cleanup bash scripts/mobile/cleanup.sh

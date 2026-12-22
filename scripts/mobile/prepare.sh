@@ -71,6 +71,7 @@ ASKPASS
       "${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'ndk;28.1.13356709'
     fi
 
+    if [[ "${USE_ACTION_FLUTTER:-}" == 1 ]]; then exit 0; fi
     dart pub global activate fvm 3.2.1
     export PATH="$HOME/.pub-cache/bin:$PATH"
     fvm install
