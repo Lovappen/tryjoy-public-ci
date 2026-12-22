@@ -1102,6 +1102,101 @@ jobs:
             exit 1
           fi
 
+          # Reuse the registry's existing base descriptors. Export and upload only the verified top layer and config.
+          base_ref="$IMAGE_REPOSITORY@$REV90_BASE_IMAGE_DIGEST"
+          timeout --kill-after=5s 60s "$work/regctl" manifest get "$base_ref" --format raw-body \
+            >"$work/base.json"
+          printf '%s  %s\n' "${REV90_BASE_IMAGE_DIGEST#sha256:}" "$work/base.json" | sha256sum --check --status
+          base_config=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$work/base.json")
+          timeout --kill-after=5s 60s "$work/regctl" blob get "$IMAGE_REPOSITORY" "$base_config" \
+            >"$work/base-config.json"
+          printf '%s  %s\n' "${base_config#sha256:}" "$work/base-config.json" | sha256sum --check --status
+          timeout --kill-after=5s 5m docker image save --output "$work/candidate.tar" "$source_image"
+          python3 - "$work" "$candidate_config_digest" <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          candidate_config_digest = sys.argv[2]
+          base = json.loads((work / "base.json").read_bytes())
+          base_config = json.loads((work / "base-config.json").read_bytes())
+          docker_type = "application/vnd.docker.distribution.manifest.v2+json"
+          oci_type = "application/vnd.oci.image.manifest.v1+json"
+          layer_types = {
+              docker_type: "application/vnd.docker.image.rootfs.diff.tar.gzip",
+              oci_type: "application/vnd.oci.image.layer.v1.tar+gzip",
+          }
+          if base["schemaVersion"] != 2 or base["mediaType"] not in layer_types:
+              raise ValueError("Unexpected base manifest")
+          if len(base_config["rootfs"]["diff_ids"]) != len(base["layers"]):
+              raise ValueError("Base layer count mismatch")
+
+          def member(archive, name):
+              matches = [entry for entry in archive.getmembers() if entry.name == name]
+              if len(matches) != 1 or not matches[0].isfile():
+                  raise ValueError("Missing or ambiguous Docker image archive member")
+              return archive.extractfile(matches[0])
+
+          def digest(path):
+              with path.open("rb") as handle:
+                  return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+
+          config_out = work / "candidate-config.json"
+          raw_out = work / "candidate-layer.tar"
+          layer_out = work / "candidate-layer.tar.gz"
+          with tarfile.open(work / "candidate.tar") as archive:
+              with member(archive, "manifest.json") as handle:
+                  entry, = json.load(handle)
+              with member(archive, entry["Config"]) as handle:
+                  config_out.write_bytes(handle.read())
+              if digest(config_out) != candidate_config_digest:
+                  raise ValueError("Candidate config digest mismatch")
+              config = json.loads(config_out.read_bytes())
+              diff_ids = config["rootfs"]["diff_ids"]
+              if (len(diff_ids) != len(base["layers"]) + 1
+                      or diff_ids[:-1] != base_config["rootfs"]["diff_ids"]
+                      or len(entry["Layers"]) != len(diff_ids)):
+                  raise ValueError("Candidate does not add exactly one layer to the base")
+              with member(archive, entry["Layers"][-1]) as handle, raw_out.open("xb") as target:
+                  if handle.peek(2).startswith(b"\x1f\x8b"):
+                      with gzip.GzipFile(fileobj=handle) as uncompressed:
+                          shutil.copyfileobj(uncompressed, target)
+                  else:
+                      shutil.copyfileobj(handle, target)
+          if digest(raw_out) != diff_ids[-1]:
+              raise ValueError("Candidate layer DiffID mismatch")
+          with raw_out.open("rb") as source, layer_out.open("xb") as target:
+              with gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as compressed:
+                  shutil.copyfileobj(source, compressed)
+          base["config"] = {
+              "mediaType": base["config"]["mediaType"],
+              "digest": candidate_config_digest,
+              "size": config_out.stat().st_size,
+          }
+          base["layers"].append({
+              "mediaType": layer_types[base["mediaType"]],
+              "digest": digest(layer_out),
+              "size": layer_out.stat().st_size,
+          })
+          manifest = {key: base[key] for key in ("schemaVersion", "mediaType", "config", "layers")}
+          (work / "expected-manifest.json").write_bytes(json.dumps(manifest, separators=(",", ":")).encode())
+          PY
+
+          for blob in "$work/candidate-config.json" "$work/candidate-layer.tar.gz"; do
+            blob_digest="sha256:$(sha256sum <"$blob" | awk '{print $1}')"
+            if ! uploaded=$(timeout --kill-after=5s 25m "$work/regctl" blob put "$IMAGE_REPOSITORY" \
+                 --digest "$blob_digest" <"$blob" 2>"$work/push.log") ||
+               [[ "$uploaded" != "$blob_digest" ]]; then
+              echo 'FAIL: rev90 mission TCR push' >&2
+              exit 1
+            fi
+          done
+
           status=0
           lookup=$(timeout --kill-after=5s 60s "$work/regctl" --verbosity error \
             manifest head "$image" --require-digest 2>&1) || status=$?
@@ -1124,13 +1219,17 @@ jobs:
             fi
           fi
 
-          if ! timeout --kill-after=5s 60s docker tag "$source_image" "$image" >/dev/null 2>&1 ||
-             ! timeout --kill-after=5s 25m docker push "$image" >"$work/push.log" 2>&1; then
+          expected_digest="sha256:$(sha256sum <"$work/expected-manifest.json" | awk '{print $1}')"
+          media_type=$(jq -er '.mediaType' "$work/expected-manifest.json")
+          if ! uploaded=$(timeout --kill-after=5s 60s "$work/regctl" manifest put "$image" \
+               --content-type "$media_type" --format '{{.Manifest.GetDescriptor.Digest}}' <"$work/expected-manifest.json" 2>"$work/push.log") ||
+             [[ "$uploaded" != "$expected_digest" ]]; then
             echo 'FAIL: rev90 mission TCR push' >&2
             exit 1
           fi
           timeout --kill-after=5s 60s "$work/regctl" manifest get "$image" --format raw-body \
             >"$work/manifest.json"
+          cmp -s -- "$work/expected-manifest.json" "$work/manifest.json"
           jq -e --arg config "$candidate_config_digest" \
             '.schemaVersion == 2 and .config.digest == $config and
              (.layers | type == "array" and length > 0)' \
