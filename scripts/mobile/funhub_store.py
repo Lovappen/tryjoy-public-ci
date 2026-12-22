@@ -103,8 +103,7 @@ def run():
         operations = info.get("uploadOperations") or f["attributes"].get("uploadOperations")
         check(operations and sum(x["length"] for x in operations) == size)
         return saved(operations)
-    checksums = dict(file=dict(hash=checksum, algorithm="SHA_256"))
-    data = dict(reference(f), attributes=dict(uploaded=True, sourceFileChecksums=checksums))
+    data = dict(reference(f), attributes=dict(uploaded=True))
     req = urllib.request.Request(path, json.dumps({"data": data}).encode(),
                                 {"Authorization": "Bearer " + auth, "Content-Type": "application/json"}, method="PATCH")
     with urllib.request.build_opener(NoRedirect).open(req, timeout=60) as r:
