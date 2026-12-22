@@ -1105,12 +1105,13 @@ jobs:
           # Reuse the registry's existing base descriptors. Export and upload only the verified top layer and config.
           base_ref="$IMAGE_REPOSITORY@$REV90_BASE_IMAGE_DIGEST"
           timeout --kill-after=5s 60s "$work/regctl" manifest get "$base_ref" --format raw-body \
-            >"$work/base.json"
+            >"$work/base.json" 2>"$work/registry-read.log"
           printf '%s  %s\n' "${REV90_BASE_IMAGE_DIGEST#sha256:}" "$work/base.json" | sha256sum --check --status
           base_config=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$work/base.json")
-          timeout --kill-after=5s 60s "$work/regctl" blob get "$IMAGE_REPOSITORY" "$base_config" \
-            >"$work/base-config.json"
-          printf '%s  %s\n' "${base_config#sha256:}" "$work/base-config.json" | sha256sum --check --status
+          # Read the already verified local base. Registry blob redirects can contain signed URLs.
+          docker image inspect "$base_ref" --format '{{json .}}' >"$work/base-config.json"
+          jq -e --arg digest "$base_config" --arg ref "$base_ref" \
+            '.Id == $digest and (.RepoDigests | index($ref) != null)' "$work/base-config.json" >/dev/null
           timeout --kill-after=5s 5m docker image save --output "$work/candidate.tar" "$source_image"
           python3 - "$work" "$candidate_config_digest" <<'PY'
           import gzip
@@ -1133,7 +1134,7 @@ jobs:
           }
           if base["schemaVersion"] != 2 or base["mediaType"] not in layer_types:
               raise ValueError("Unexpected base manifest")
-          if len(base_config["rootfs"]["diff_ids"]) != len(base["layers"]):
+          if len(base_config["RootFS"]["Layers"]) != len(base["layers"]):
               raise ValueError("Base layer count mismatch")
 
           def member(archive, name):
@@ -1159,7 +1160,7 @@ jobs:
               config = json.loads(config_out.read_bytes())
               diff_ids = config["rootfs"]["diff_ids"]
               if (len(diff_ids) != len(base["layers"]) + 1
-                      or diff_ids[:-1] != base_config["rootfs"]["diff_ids"]
+                      or diff_ids[:-1] != base_config["RootFS"]["Layers"]
                       or len(entry["Layers"]) != len(diff_ids)):
                   raise ValueError("Candidate does not add exactly one layer to the base")
               with member(archive, entry["Layers"][-1]) as handle, raw_out.open("xb") as target:
@@ -1228,7 +1229,7 @@ jobs:
             exit 1
           fi
           timeout --kill-after=5s 60s "$work/regctl" manifest get "$image" --format raw-body \
-            >"$work/manifest.json"
+            >"$work/manifest.json" 2>"$work/registry-read.log"
           cmp -s -- "$work/expected-manifest.json" "$work/manifest.json"
           jq -e --arg config "$candidate_config_digest" \
             '.schemaVersion == 2 and .config.digest == $config and
@@ -1236,7 +1237,7 @@ jobs:
             "$work/manifest.json" >/dev/null
           manifest_digest="sha256:$(sha256sum <"$work/manifest.json" | awk '{print $1}')"
           timeout --kill-after=5s 60s "$work/regctl" manifest get \
-            "$IMAGE_REPOSITORY@$manifest_digest" --format raw-body >"$work/immutable.json"
+            "$IMAGE_REPOSITORY@$manifest_digest" --format raw-body >"$work/immutable.json" 2>"$work/registry-read.log"
           cmp -- "$work/manifest.json" "$work/immutable.json"
           printf 'PASS: rev90 mission image published tag=%s manifest=%s config=%s source=%s base=%s\n' \
             "$tag" "$manifest_digest" "$candidate_config_digest" \
