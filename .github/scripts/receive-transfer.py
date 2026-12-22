@@ -437,7 +437,7 @@ def save_layer_diff_id(stream, descriptor, expected, limit, output):
 
 
 def docker_image_layer(stage, repo, digest, config, layers, output, transport=False,
-                       verify_only=False):
+                       verify_only=False, seed_index=-1):
     label = "TRANSPORT" if transport else "BASE"
     ref = repo + "@" + digest
     stage(label + "_PULL")
@@ -492,8 +492,9 @@ def docker_image_layer(stage, repo, digest, config, layers, output, transport=Fa
             with archive_member(archive, members, config_name, config["size"]) as source:
                 diff_ids = config_diff_ids(source.read(), config, layers, transport=transport)
             stage(label + "_LAYER")
-            with archive_member(archive, members, names[-1], max(tar_limit, layers[-1]["size"])) as source:
-                save_layer_diff_id(source, layers[-1], diff_ids[-1], tar_limit, output)
+            seed_layer = layers[seed_index]
+            with archive_member(archive, members, names[seed_index], max(tar_limit, seed_layer["size"])) as source:
+                save_layer_diff_id(source, seed_layer, diff_ids[seed_index], tar_limit, output)
     return diff_ids
 
 
@@ -556,11 +557,12 @@ def run(stage, args, config_path):
     require(matches(r"[0-9]{1,30}", run_id) and matches(r"[0-9a-f]{40}", source_sha))
     require(all(matches(DIGEST, digest) for digest in (capsule_digest, target_digest, transport_digest)),
             "DIGEST_FORMAT")
+    mission_rev90 = prod_candidate and repo == HOST + "/tryjoy/meta-chatbot" and base == MISSION_REV90_BASE
     if prod_candidate:
         namespace = HOST + "/tryjoy/"
         require(repo.startswith(namespace))
         service = repo[len(namespace):]
-        if service == "meta-chatbot" and base == MISSION_REV90_BASE:
+        if mission_rev90:
             require(source_sha == MISSION_REV90_SOURCE)
             tag = f"mission-rev90-{source_sha}-{run_id}"
         else:
@@ -600,9 +602,14 @@ def run(stage, args, config_path):
     base_manifest = registry.get_manifest(base)
     stage("BASE_MANIFEST")
     base_config, base_layers = read_manifest(base_manifest, base)
-    require(metadata["base_layer_digest"] == base_layers[-1]["digest"])
+    seed_index = -1
+    if mission_rev90:
+        require(len(base_layers) == 13)
+        require(base_layers[-2]["size"] == 274649364 and base_layers[-1]["size"] == 1573)
+        seed_index = -2
+    require(metadata["base_layer_digest"] == base_layers[seed_index]["digest"])
     with tempfile.TemporaryFile() as tar, tempfile.TemporaryFile() as seed_file:
-        base_diff_ids = docker_image_layer(stage, repo, base, base_config, base_layers, tar)
+        base_diff_ids = docker_image_layer(stage, repo, base, base_config, base_layers, tar, seed_index=seed_index)
         stage("SEED")
         tar.seek(0)
         require(not os.environ.get("GZIP"))

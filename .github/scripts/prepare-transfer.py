@@ -21,6 +21,8 @@ CONFIG_TYPE = "application/vnd.docker.container.image.v1+json"
 LAYER_TYPE = "application/vnd.docker.image.rootfs.diff.tar.gzip"
 LIMIT = 16 * 1024**2
 BLOCK = 1024**2
+MISSION_REV90_BASE = "sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92"
+MISSION_REV90_SOURCE = "fc81045a2af018f69d6817b1b84b88f8cf271c28"
 
 
 def require(condition):
@@ -158,6 +160,13 @@ def prepare_overlay(args):
     require(manifest["layers"][:-1] == base["layers"])
     check_descriptor(base["config"], CONFIG_TYPE)
     check_descriptor(manifest["config"], CONFIG_TYPE)
+    seed_index = -1
+    if base_digest == MISSION_REV90_BASE and source_sha == MISSION_REV90_SOURCE:
+        # This image adds a small launcher layer after the application JAR.
+        require(len(base["layers"]) == 13)
+        require(base["layers"][-2]["size"] == 274649364 and base["layers"][-1]["size"] == 1573)
+        seed_index = -2
+        check_descriptor(base["layers"][seed_index], LAYER_TYPE)
     require(digest_bytes(config) == manifest["config"]["digest"] and len(config) == manifest["config"]["size"])
     with tempfile.TemporaryDirectory(prefix=".transfer-", dir=".") as tmp:
         work = Path(tmp)
@@ -170,7 +179,7 @@ def prepare_overlay(args):
             base_config, layers, base_diff_ids = open_image(archive)
             require(digest_bytes(base_config) == base["config"]["digest"]
                     and len(base_config) == base["config"]["size"] and len(layers) == len(base["layers"]))
-            verified_layer(archive, layers[-1], base_diff_ids[-1], raw)
+            verified_layer(archive, layers[seed_index], base_diff_ids[seed_index], raw)
         config_object = json.loads(config)
         require(config_object["rootfs"]["diff_ids"][:-1] == base_diff_ids)
         overlay = Path("layer.tar")
@@ -186,7 +195,7 @@ def prepare_overlay(args):
         layer_size, patch_digest, patch_size = delta(seed, target, patch, restored)
         metadata = json_bytes({
             "version": 1, "run_id": run_id, "source_sha": source_sha, "base_digest": base_digest,
-            "base_layer_digest": base["layers"][-1]["digest"], "seed_digest": seed_digest,
+            "base_layer_digest": base["layers"][seed_index]["digest"], "seed_digest": seed_digest,
             "seed_size": seed_size, "manifest_digest": manifest_digest, "patch_digest": patch_digest,
         })
         capsule = work / "capsule.zip"
