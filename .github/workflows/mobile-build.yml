@@ -29,7 +29,7 @@ jobs:
       github.event.repository.fork == false &&
       vars.ACTIONS_STEP_DEBUG != 'true' &&
       vars.ACTIONS_RUNNER_DEBUG != 'true'
-    runs-on: ${{ inputs.mode != 'verify' && inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.mode != 'verify' && inputs.platform == 'ios' && 'xcode-27' || 'ubuntu-24.04' }}
     environment: production-signing
     timeout-minutes: 60
     env:
@@ -50,6 +50,10 @@ jobs:
           RUN_DEBUG: ${{ runner.debug }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash scripts/mobile/guard.sh
+
+      - name: Verify iOS build toolchain
+        if: inputs.mode == 'sign' && inputs.platform == 'ios'
+        run: bash scripts/mobile/check-ios-toolchain.sh
 
       - name: Stage approved source on the runner
         env:

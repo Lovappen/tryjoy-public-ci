@@ -35,6 +35,22 @@ reject env PLATFORM=unknown bash guard.sh
 reject env MODE=unknown bash guard.sh
 reject env PLATFORM=android MODE=prepare bash guard.sh
 
+(
+  xcodebuild() {
+    [[ "$*" == '-version' ]]
+    printf 'Xcode %s\nBuild version synthetic\n' "$TEST_XCODE"
+  }
+  xcrun() {
+    [[ "$*" == '--sdk iphoneos --show-sdk-version' ]]
+    printf '%s\n' "$TEST_IOS_SDK"
+  }
+  export -f xcodebuild xcrun
+  TEST_XCODE=27.2 TEST_IOS_SDK=27.2 bash check-ios-toolchain.sh
+  reject env TEST_XCODE=26.5 TEST_IOS_SDK=27.2 bash check-ios-toolchain.sh
+  reject env TEST_XCODE=27.2 TEST_IOS_SDK=26.5 bash check-ios-toolchain.sh
+  reject env TEST_XCODE=27.2 TEST_IOS_SDK=unknown bash check-ios-toolchain.sh
+)
+
 fixture='synthetic private process output'
 [[ "$(bash run-quiet.sh fixture printf '%s\n' "$fixture")" == 'PASS: fixture' ]]
 if output="$(bash run-quiet.sh fixture bash -c 'printf "%s\n" "$1" >&2; exit 1' bash "$fixture")"; then

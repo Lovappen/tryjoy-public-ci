@@ -35,6 +35,17 @@ case "$1" in
       exit 1
     fi
     test -s "$work/app.$ext"
+    if [[ "$PLATFORM" == ios ]]; then
+      app_plist="$(unzip -Z1 "$work/app.ipa" | awk '/^Payload\/[^/]+\.app\/Info\.plist$/')"
+      [[ -n "$app_plist" && "$app_plist" != *$'\n'* ]]
+      unzip -p "$work/app.ipa" "$app_plist" > "$work/app-info.plist"
+      sdk_name="$(plutil -extract DTSDKName raw -o - "$work/app-info.plist")"
+      if [[ ! "$sdk_name" =~ ^iphoneos([1-9][0-9]*)(\.[0-9]+)*$ ]] || (( BASH_REMATCH[1] < 27 )); then
+        echo '::error::The IPA must be built with iPhoneOS SDK 27 or later'
+        exit 1
+      fi
+      printf 'IPA SDK: %s\n' "$sdk_name"
+    fi
     shasum -a 256 "$work/app.$ext" | cut -d' ' -f1
     seal "$work/app.$ext" package
     ;;
