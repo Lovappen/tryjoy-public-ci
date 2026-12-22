@@ -24,7 +24,7 @@ jobs:
       github.event.repository.fork == false &&
       vars.ACTIONS_STEP_DEBUG != 'true' &&
       vars.ACTIONS_RUNNER_DEBUG != 'true'
-    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.platform == 'ios' && 'macos-latest' || 'ubuntu-24.04' }}
     environment: production-signing
     timeout-minutes: 60
     env:
@@ -60,12 +60,14 @@ jobs:
           java-version: '17'
 
       - name: Set up Ruby
+        if: inputs.platform == 'ios'
         uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
           ruby-version: '3.3'
           bundler-cache: false
 
       - name: Install private build gems on the runner
+        if: inputs.platform == 'ios'
         run: bash scripts/mobile/run-quiet.sh gems bash scripts/mobile/prepare.sh gems
 
       - name: Set up Flutter
@@ -78,6 +80,7 @@ jobs:
 
       - name: Prepare build dependencies
         env:
+          USE_ACTION_FLUTTER: "1"
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           UNITY_REPOSITORY: ${{ vars.FUNUNITY_SOURCE_REPOSITORY }}
           INTIFACE_REPOSITORY: ${{ vars.INTIFACE_SOURCE_REPOSITORY }}
