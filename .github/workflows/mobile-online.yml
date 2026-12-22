@@ -1,0 +1,136 @@
+name: Mobile Online build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Mobile platform
+        required: true
+        type: choice
+        options: [android, ios]
+      source_sha:
+        description: Approved full source commit SHA
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  mobile:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      vars.ACTIONS_STEP_DEBUG != 'true' &&
+      vars.ACTIONS_RUNNER_DEBUG != 'true'
+    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
+    environment: production-signing
+    timeout-minutes: 60
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      MODE: sign
+      SOURCE_REPOSITORY: ${{ vars.FUNAPP_SOURCE_REPOSITORY }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Checkout public orchestration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify execution policy
+        id: policy
+        env:
+          APPROVED_SHA: ${{ vars.FUNAPP_ONLINE_SHA }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          RUN_DEBUG: ${{ runner.debug }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/mobile/guard.sh
+
+      - name: Stage approved source on the runner
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: bash scripts/mobile/run-quiet.sh source-checkout bash scripts/mobile/prepare.sh source
+
+      - name: Set up JDK 17
+        if: inputs.platform == 'android'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: false
+
+      - name: Install private build gems on the runner
+        run: bash scripts/mobile/run-quiet.sh gems bash scripts/mobile/prepare.sh gems
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: false
+          pub-cache: false
+
+      - name: Prepare build dependencies
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          UNITY_REPOSITORY: ${{ vars.FUNUNITY_SOURCE_REPOSITORY }}
+          INTIFACE_REPOSITORY: ${{ vars.INTIFACE_SOURCE_REPOSITORY }}
+          INTIFACE_SHA256: ${{ vars.INTIFACE_IOS_SHA256 }}
+          UNITY_SHA256: ${{ inputs.platform == 'ios' && vars.FUNUNITY_IOS_SHA256 || vars.FUNUNITY_ANDROID_SHA256 }}
+        run: bash scripts/mobile/run-quiet.sh dependencies bash scripts/mobile/prepare.sh dependencies
+
+      - name: Stage approved signing source on the runner
+        if: inputs.platform == 'ios'
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          MATCH_SOURCE_REPOSITORY: ${{ vars.MATCH_SOURCE_REPOSITORY }}
+          MATCH_SOURCE_SHA: ${{ vars.MATCH_SOURCE_SHA }}
+        run: bash scripts/mobile/run-quiet.sh signing-source-checkout bash scripts/mobile/prepare.sh signing-source
+
+      - name: Fetch locked build inputs
+        env:
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: bash scripts/mobile/run-quiet.sh pinned-inputs bash scripts/mobile/online.sh inputs
+
+      - name: Install distribution identity and App Store profiles
+        if: inputs.platform == 'ios'
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_SOURCE_SHA: ${{ vars.MATCH_SOURCE_SHA }}
+        run: bash scripts/mobile/run-quiet.sh app-store-signing bash scripts/mobile/online.sh profiles
+
+      - name: Build and seal Android
+        if: inputs.platform == 'android'
+        env:
+          TFI_JKS_BASE64: ${{ secrets.TFI_JKS_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS || 'meta' }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RECIPIENT: ${{ vars.MOBILE_DELIVERY_CERT_B64 }}
+        run: bash scripts/mobile/online.sh build
+
+      - name: Build and seal iOS
+        if: inputs.platform == 'ios'
+        env:
+          RECIPIENT: ${{ vars.MOBILE_DELIVERY_CERT_B64 }}
+        run: bash scripts/mobile/online.sh build
+
+      - name: Retain encrypted delivery for one day
+        if: always() && steps.policy.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-${{ inputs.platform }}
+          path: ${{ runner.temp }}/mobile-ci/delivery/*.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Destroy temporary build files and signing credentials
+        if: always()
+        run: bash scripts/mobile/run-quiet.sh cleanup bash scripts/mobile/cleanup.sh
