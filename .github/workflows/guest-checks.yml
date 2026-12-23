@@ -2,6 +2,9 @@ name: Guest checks
 on:
   workflow_dispatch:
     inputs:
+      save_screenshots:
+        type: boolean
+        default: false
       paired_hosts:
         type: boolean
         default: false
@@ -115,6 +118,33 @@ jobs:
           mkdir -p "$ARENA_SCREENSHOT_DIR"
           cd source
           npm run check:webhost >/dev/null 2>&1
+      - name: Store approved screenshots in a private draft
+        if: ${{ inputs.save_screenshots && inputs.paired_hosts && !cancelled() && steps.fetch_source.outcome == 'success' }}
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          DRAFT: ${{ secrets.GUEST_SCREENSHOT_DRAFT }}
+          SHA: ${{ inputs.source_sha }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$DRAFT" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          (
+            cd "$RUNNER_TEMP/arena-comparison"
+            [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]] || exit 80
+            [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft')" == true ]] || exit 81
+            count=0
+            for image in ios-1.png ios-2.png web-1.png web-2.png; do
+              [[ -f "$image" && ! -L "$image" ]] || continue
+              [[ "$(stat -f %z "$image")" -lt 8388608 ]] || exit 82
+              [[ "$(sips -g format "$image" | tail -1)" == *'format: png' ]] || exit 83
+              name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$image"
+              curl --fail --silent --max-time 60 --request POST \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: image/png" \
+                --data-binary "@$image" "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$name" || exit 84
+              count=$((count+1))
+            done
+            [[ "$count" -gt 0 ]] || exit 85
+          ) >/dev/null 2>&1
       - name: Clean workspace
         if: always()
         run: rm -rf -- source "$RUNNER_TEMP/arena-comparison" "$RUNNER_TEMP/input" "$RUNNER_TEMP/input.zip" >/dev/null 2>&1
