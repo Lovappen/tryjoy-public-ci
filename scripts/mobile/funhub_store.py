@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from funhub_profiles import API, PINS, NoRedirect, check, digest, reference, request, rows, seal, token
 
 VERSION = "1.1.0"
-BUILD = "2116"
+BUILD = "2117"
 
 
 def profile(auth, profiles, bundle, cert):
