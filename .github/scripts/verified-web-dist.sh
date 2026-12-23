@@ -126,12 +126,38 @@ printf 'STATUS: %s\n' "$stage" >&3
 run_container --network none --mount "$project_mount" \
   --mount "type=bind,source=$source_dir,target=/source,readonly" "$image" cp -a /source/. /work/
 
+# Parse only bounded numeric locations and a closed error kind, never source or free-form text.
+run_check() {
+  local test_file="$1"
+  shift
+  local result="$work/check.log"
+  if run_container --network none --mount "$project_mount,readonly" "$image" node "$@" "$test_file" >"$result" 2>&1; then
+    return 0
+  fi
+  python3 - "$result" "$test_file" >&3 <<'DIAGNOSTIC'
+import re, sys
+with open(sys.argv[1], "rb") as log:
+    data = log.read(262144)
+labels = (b"ERR_ASSERTION", b"ERR_MODULE_NOT_FOUND", b"TypeError", b"ReferenceError", b"SyntaxError",
+          b"TimeoutError", b"strict mode violation", b"browserType.launch", b"Target closed", b"ERR_UNKNOWN_FILE_EXTENSION")
+kind = next((i for i, label in enumerate(labels, 1) if label in data), 0)
+positions = re.findall(re.escape(sys.argv[2].encode()) + rb":([1-9][0-9]{0,5})(?::|\))", data)
+print("CHECK_FAILED kind=%d line=%d" % (kind, int(positions[0]) if positions else 0))
+DIAGNOSTIC
+  return 1
+}
+
 stage=node-tests
+node_failures=0
 for path in "${node_tests[@]}"; do
   test_number=$(( test_number + 1 ))
   printf 'STATUS: %s test=%d\n' "$stage" "$test_number" >&3
-  run_container --network none --mount "$project_mount,readonly" "$image" node --test "$path"
+  if ! run_check "$path" --test; then
+    printf 'RESULT: FAIL stage=node-tests test=%d\n' "$test_number" >&3
+    node_failures=$((node_failures + 1))
+  fi
 done
+if (( node_failures )); then stage=node-summary; exit 1; fi
 
 stage=web-build
 printf 'STATUS: %s\n' "$stage" >&3
@@ -148,7 +174,7 @@ bad_dist_entry=$(find "$dist" \( -name '*.map' -o \( ! -type d ! -type f \) \) -
 stage=chromium-tests
 test_number=1
 printf 'STATUS: %s test=%d\n' "$stage" "$test_number" >&3
-run_container --network none --mount "$project_mount,readonly" "$image" node "$browser_test"
+run_check "$browser_test"
 
 stage=publish-local
 mv -T -- "$dist" "$root/dist"

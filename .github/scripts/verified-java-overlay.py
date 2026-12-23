@@ -325,7 +325,12 @@ def verify_binary_compatibility(service, original, cp, compiled, java):
     new_api = javap_members(new_classpath, classes)
     for name, (header, members) in old_api.items():
         new_header, new_members = new_api[name]
-        require(header == new_header and members.items() <= new_members.items(), "binary_compatibility")
+        if header != new_header or not members.items() <= new_members.items():
+            owner = name.split("$", 1)[0].replace(".", "/")
+            position = sorted(java).index(owner) + 1 if owner in java else 0
+            missing = len(members.items() - new_members.items())
+            report(f"abi_failure file={position} header={int(header != new_header)} members={missing}")
+            raise VerificationError("binary_compatibility")
     changed = {path.relative_to(compiled).as_posix().removesuffix(".class") for path in compiled.rglob("*.class")}
     verify_implementations(cp, new_classpath, changed, old_api, new_api)
 
@@ -425,6 +430,27 @@ def tool(files, pattern):
     return matches[0]
 
 
+def test_diagnostic(case, problem, selectors):
+    # Never publish arbitrary test names, messages, source, stack traces or assertion operands.
+    owner = (case.get("classname") or "").split("$", 1)[0]
+    number = selectors.index(owner) + 1 if owner in selectors else 0
+    data = (problem.get("type") or "") + "\n" + (problem.text or "")[:32768]
+    kinds = ("UnnecessaryStubbingException", "PotentialStubbingProblem", "InvalidUseOfMatchersException",
+             "WantedButNotInvoked", "TooManyActualInvocations", "NoInteractionsWanted", "ArgumentsAreDifferent",
+             "NoClassDefFoundError", "ClassNotFoundException", "NoSuchMethodError", "IllegalAccessError",
+             "NullPointerException", "ClassCastException", "IllegalArgumentException", "IllegalStateException",
+             "UnsupportedOperationException", "UnfinishedStubbingException", "MockitoException",
+             "ExceptionInInitializerError", "AssertionFailedError", "AssertionError", "BizException")
+    code = next((i for i, kind in enumerate(kinds, 1) if kind in data), 0)
+    location = 0
+    if number:
+        filename = owner.split(".")[-1] + ".java"
+        found = re.search(r"\(" + re.escape(filename) + r":([1-9][0-9]{0,5})\)", data)
+        if found:
+            location = int(found[1])
+    report(f"test_failure suite={number} line={location} code={code}")
+
+
 def test_suite(service, source, changed_tests, base_cp, tools, root, approvals):
     cp_files = sorted(tools.glob("*.jar"))
     require(all(path.is_file() and not path.is_symlink() for path in cp_files), "tool_path")
@@ -479,6 +505,7 @@ def test_suite(service, source, changed_tests, base_cp, tools, root, approvals):
             error = case.find("error")
             if failure is not None or error is not None:
                 report(f"test_run failed_test={attempted}")
+                test_diagnostic(case, failure if failure is not None else error, selectors)
             else:
                 passed += 1
     require(result.returncode == 0 and attempted > 0 and passed == attempted

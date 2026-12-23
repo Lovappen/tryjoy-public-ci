@@ -155,6 +155,8 @@ def verified_diagnostics(log):
         if (line == b"overlay verified"
                 or re.fullmatch(rb"test_run (?:passed|failed_test)=[1-9][0-9]{0,5}", line)
                 or re.fullmatch(rb"(?:source|test)_compile file=[1-9][0-9]{0,3} line=[1-9][0-9]{0,6}", line)
+                or re.fullmatch(rb"test_failure suite=[0-9]{1,3} line=[0-9]{1,6} code=[0-9]{1,2}", line)
+                or re.fullmatch(rb"abi_failure file=[0-9]{1,4} header=[01] members=[0-9]{1,5}", line)
                 or failure and failure[1].decode("ascii") in JAVA_FAILURES):
             report(line.decode("ascii"))
     return digests
