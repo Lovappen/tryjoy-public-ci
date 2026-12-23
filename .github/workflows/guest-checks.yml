@@ -2,6 +2,9 @@ name: Guest checks
 on:
   workflow_dispatch:
     inputs:
+      include_assets:
+        type: boolean
+        default: false
       source_sha:
         description: Reviewed private source commit
         required: true
@@ -43,6 +46,39 @@ jobs:
             git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
             rm -rf .git
           ) >/dev/null 2>&1
+      - name: Fetch approved asset snapshot
+        if: inputs.include_assets
+        env:
+          REPO: ${{ secrets.GUEST_ASSET_REPOSITORY }}
+          SHA: ${{ secrets.GUEST_ASSET_SHA }}
+          PATHS: ${{ secrets.GUEST_ASSET_PATHS }}
+          ASSET: ${{ secrets.GUEST_ASSET_ID }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$ASSET" =~ ^[0-9]+$ && -n "$PATHS" ]]
+          mkdir "$RUNNER_TEMP/input"
+          cd "$RUNNER_TEMP/input"
+          (
+            git init -q
+            git remote add origin "https://github.com/$REPO.git"
+            printf '%s\n' "$PATHS" | git sparse-checkout set --stdin
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+            git fetch -q --depth=1 --filter=blob:none --no-tags origin "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/input.zip"
+          ) >/dev/null 2>&1
+      - name: Import approved assets
+        if: inputs.include_assets
+        run: |
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          cd source
+          export GUEST_ASSET_ROOT="$RUNNER_TEMP/input" ARENA_LEGACY_LFS_ZIP="$RUNNER_TEMP/input.zip"
+          npm run check:assets >/dev/null 2>&1
       - name: Contracts
         run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run check:contracts >/dev/null 2>&1
       - name: Browser build
@@ -54,4 +90,4 @@ jobs:
         run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run build:native >/dev/null 2>&1
       - name: Clean workspace
         if: always()
-        run: rm -rf -- source >/dev/null 2>&1
+        run: rm -rf -- source "$RUNNER_TEMP/input" "$RUNNER_TEMP/input.zip" >/dev/null 2>&1
