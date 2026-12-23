@@ -166,6 +166,80 @@ jobs:
               count=$((count+1))
             done
             [[ "$count" -gt 0 ]] || exit 85
+            for entry in web-metrics.json:web-chromium-swiftshader ios-metrics.json:ios-simulator-threert; do
+              metrics="${entry%%:*}"
+              expected_host="${entry#*:}"
+              if [[ ! -e "$metrics" && ! -L "$metrics" ]]; then
+                continue
+              fi
+              [[ -f "$metrics" && ! -L "$metrics" ]] || exit 88
+              [[ "$(stat -f %z "$metrics")" -le 4096 ]] || exit 88
+              payload="$(python3 - "$metrics" "$expected_host" <<'PY'
+          import json, math, os, sys
+
+          path, expected_host = sys.argv[1], sys.argv[2]
+          allowed_hosts = {"web-chromium-swiftshader", "ios-simulator-threert"}
+          allowed_numeric = {
+              "fps", "frameMsP50", "frameMsP95", "firstFrameMs",
+              "drawCalls", "triangles", "renderWidth", "renderHeight",
+              "skinMs", "rasterMs", "uploadMs", "samples",
+          }
+
+          if expected_host not in allowed_hosts or os.path.islink(path) or not os.path.isfile(path):
+              sys.exit(1)
+
+          with open(path, "rb") as f:
+              raw = f.read(4097)
+          if len(raw) > 4096:
+              sys.exit(1)
+
+          def reject_duplicates(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj:
+                      raise ValueError("duplicate key")
+                  obj[k] = v
+              return obj
+
+          def reject_constant(_):
+              raise ValueError("non-finite")
+
+          try:
+              data = json.loads(
+                  raw.decode("utf-8"),
+                  object_pairs_hook=reject_duplicates,
+                  parse_constant=reject_constant,
+              )
+          except Exception:
+              sys.exit(1)
+
+          if type(data) is not dict:
+              sys.exit(1)
+
+          if "host" not in data or type(data["host"]) is not str or data["host"] != expected_host:
+              sys.exit(1)
+
+          clean = {"host": expected_host}
+          for k, v in data.items():
+              if k == "host":
+                  continue
+              if k not in allowed_numeric:
+                  sys.exit(1)
+              if type(v) not in (int, float) or not math.isfinite(v):
+                  sys.exit(1)
+              if v < 0 or v > 1000000:
+                  sys.exit(1)
+              clean[k] = 0.0 if (type(v) is float and v == 0.0) else v
+
+          sys.stdout.write(json.dumps(clean, allow_nan=False, separators=(",", ":"), sort_keys=True))
+          PY
+          )" || exit 88
+              [[ -n "$payload" ]] || exit 88
+              name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$metrics"
+              curl --fail --silent --output /dev/null --max-time 60 --request POST \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+                --data-binary "$payload"$'\n' "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$name" || exit 89
+            done
           ) >/dev/null 2>&1
       - name: Clean workspace
         if: always()
