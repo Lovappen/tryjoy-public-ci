@@ -8,6 +8,9 @@ exec >/dev/null 2>&1
 stage=guard
 report_failure() {
   local rc=$?
+  if [[ "$stage" == immutable-package ]]; then
+    rm -f -- "$DOCKER_CONFIG/config.json"
+  fi
   if (( rc != 0 )); then printf '::error::Isolated probe failed at %s\n' "$stage" >&3; fi
 }
 trap report_failure EXIT
@@ -37,7 +40,7 @@ fi
 cd "$root"
 stage=specification
 printf '%s  spec.json\n' "$APPROVAL" | sha256sum --check --status
-jq -e 'type == "object" and (keys == ["digest", "fixture", "mysqlDigest", "probeDigest", "source"])' spec.json
+jq -e 'type == "object" and (keys == ["digest", "fixture", "image", "jar", "mysqlDigest", "probeDigest", "repository", "source"])' spec.json
 fixture=$(jq -er '.fixture | select(test("^[0-9a-f]{40}$"))' spec.json)
 source_sha=$(jq -er '.source | select(test("^[0-9a-f]{40}$"))' spec.json)
 [[ "$fixture" != "$source_sha" ]]
@@ -48,7 +51,14 @@ probe_digest=$(jq -er '.probeDigest | select(test("^sha256:[0-9a-f]{64}$"))' spe
 for image_digest in "$digest" "$mysql_digest" "$probe_digest"; do
   [[ "$image_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
 done
-admin_image="$registry/tryjoy/meta-admin@$digest"
+repository=$(jq -er '.repository | strings' spec.json)
+image=$(jq -er '.image | strings' spec.json)
+jar=$(jq -er '.jar | strings' spec.json)
+# Pin credential destinations and the path to extract without embedding private identifiers.
+printf '%s' "$repository" | sha256sum | cut -d ' ' -f 1 | grep -Fxq 020b87aa8a5dbb47a20de86e34b86ba387774f28ce774b4e7c9600b67c52dc18
+printf '%s' "$image" | sha256sum | cut -d ' ' -f 1 | grep -Fxq 633c3694661ee4185a9cd810cf21adacda4e5297332735f270c33d5ee2d62618
+printf '%s' "$jar" | sha256sum | cut -d ' ' -f 1 | grep -Fxq aa47fd3b373832f136d40ce708719bb098e66966f8b67c9b3146e0b011797d95
+admin_image="$registry/$image@$digest"
 mysql_image="docker.io/library/mysql@$mysql_digest"
 probe_image="docker.io/library/ubuntu@$probe_digest"
 
@@ -58,7 +68,7 @@ fetch_revision() {
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="$auth" \
     GIT_TERMINAL_PROMPT=0 timeout 3m git -C "$directory" -c credential.helper= -c http.followRedirects=false \
     -c protocol.file.allow=never -c protocol.ext.allow=never fetch -q --no-tags --depth=1 \
-    'https://github.com/Lovappen/tryfun-meta-admin.git' "$sha"
+    "https://github.com/$repository.git" "$sha"
   [[ "$(git -C "$directory" rev-parse 'FETCH_HEAD^{commit}')" == "$sha" ]]
   git -C "$directory" -c core.hooksPath=/dev/null checkout --quiet --detach "$sha"
   rm -rf -- "$directory/.git"
@@ -87,7 +97,7 @@ case "$1" in
     rm -f -- "$DOCKER_CONFIG/config.json"
     timeout 1m docker create --name "$name-admin" --network none --platform linux/amd64 "$admin_image"
     mkdir input
-    timeout 3m docker cp "$name-admin:/home/webapps/tryfun-admin-server/tryfun-admin-server-1.17.0-SNAPSHOT.jar" input/service.jar
+    timeout 3m docker cp "$name-admin:$jar" input/service.jar
     docker rm -v "$name-admin"
     docker image rm "$admin_image"
     stage=boot-jar
@@ -154,11 +164,20 @@ from pathlib import Path
 
 output = Path("private-probe.log").read_bytes()
 stage = re.search(rb"(?m)^PROBE_STAGE=([1-9][0-9]{0,3})$", output)
-java_line = re.search(
-    rb"(?m)^(?:[ \t]+at AdminReclaimMysqlProbe[.$][A-Za-z0-9_.$<>]+\(AdminReclaimMysqlProbe\.java:([1-9][0-9]{0,3})\)[ \t]*$|/probe/AdminReclaimMysqlProbe\.java:([1-9][0-9]{0,3}):)",
-    output,
+java_files = {
+    path.name.encode() for path in Path("fixture/mysql-probe").rglob("*.java")
+    if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*\.java", path.name)
+}
+java_frames = re.compile(
+    rb"(?m)^(?:[ \t]+at [A-Za-z0-9_.$<>]+\(([A-Za-z_$][A-Za-z0-9_$]*\.java):([1-9][0-9]{0,3})\)[ \t]*$"
+    rb"|/probe/(?:[A-Za-z0-9_./-]*/)?([A-Za-z_$][A-Za-z0-9_$]*\.java):([1-9][0-9]{0,3}):)"
 )
-line = next((value for value in java_line.groups() if value), b"0") if java_line else b"0"
+line = next(
+    (stack_line or compile_line
+     for stack_name, stack_line, compile_name, compile_line in java_frames.findall(output)
+     if (stack_name or compile_name) in java_files),
+    b"0",
+)
 print(f"PROBE_STAGE={stage[1].decode() if stage else '0'} JAVA_LINE={line.decode()}")
 PY
       rm -f private-probe.log
