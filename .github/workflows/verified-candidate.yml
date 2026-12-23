@@ -1,5 +1,5 @@
 name: Verify private candidate
-run-name: Verify ${{ inputs.component }} ${{ inputs.candidate_sha }} relay=${{ inputs.relay }}
+run-name: Verify ${{ inputs.component }} / ${{ inputs.approval }} / relay=${{ inputs.relay }}
 
 on:
   workflow_dispatch:
@@ -8,15 +8,12 @@ on:
         type: choice
         required: true
         options: [game, admin, web]
-      candidate_sha:
-        description: Reviewed private commit
+      approval:
+        description: SHA-256 of the reviewed private build specification
         type: string
         required: true
-      base_digest:
-        description: Pinned private runtime digest (servers only)
-        type: string
       relay:
-        description: Put the tested package in the private registry for operator handoff
+        description: Hand off verified bytes to the private registry
         type: boolean
         default: false
 
@@ -24,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: verified-candidate-${{ inputs.component }}-${{ inputs.candidate_sha }}
+  group: verified-candidate-${{ inputs.component }}
   cancel-in-progress: false
 
 jobs:
@@ -38,9 +35,7 @@ jobs:
     timeout-minutes: 45
     env:
       SERVICE: ${{ inputs.component }}
-      CANDIDATE: ${{ inputs.candidate_sha }}
-      REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
-      REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+      APPROVAL: ${{ inputs.approval }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -50,34 +45,45 @@ jobs:
         with:
           distribution: temurin
           java-version: '8'
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        if: inputs.component == 'web'
-        with:
-          node-version: '22'
-          package-manager-cache: false
-      - name: Fetch reviewed revisions and verify immutable baseline
+      - name: Bind the approved private specification
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
-          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
           RUN_DEBUG: ${{ runner.debug }}
-        run: bash .github/scripts/verified-candidate.sh prepare
-      - name: Verify server package and regression suite
+          APPROVED_SPEC: ${{ secrets[format('VERIFIED_{0}_SPEC', inputs.component)] }}
+        run: bash .github/scripts/verified-candidate.sh spec
+      - name: Fetch reviewed revision
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: bash .github/scripts/verified-candidate.sh source
+      - name: Fetch immutable service package
         if: inputs.component != 'web'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY_USER: ${{ secrets.VERIFIED_TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PULL_TOKEN || secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/verified-candidate.sh baseline
+      - name: Compile and test offline
+        if: inputs.component != 'web'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
         run: bash .github/scripts/verified-candidate.sh java
-      - name: Verify web package and browser interactions
+      - name: Build and exercise web UI offline
         if: inputs.component == 'web'
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: bash .github/scripts/verified-web-dist.sh "$RUNNER_TEMP/candidate/source" "$RUNNER_TEMP/candidate/tools"
-      - name: Relay verified package and check readback
+          RUN_DEBUG: ${{ runner.debug }}
+        run: bash .github/scripts/verified-web-dist.sh
+      - name: Verify a private transfer by digest before promoting it
         if: inputs.relay
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
           RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY_USER: ${{ secrets.VERIFIED_TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
         run: bash .github/scripts/verified-candidate.sh relay
       - name: Remove private workspace
         if: always()
