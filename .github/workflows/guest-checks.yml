@@ -44,14 +44,14 @@ jobs:
             rm -rf .git
           ) >/dev/null 2>&1
       - name: Contracts
-        run: cd source && npm run check:contracts >/dev/null 2>&1
+        run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run check:contracts >/dev/null 2>&1
       - name: Browser build
-        run: cd source && npm run check:browser >/dev/null 2>&1
+        run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run check:browser >/dev/null 2>&1
       - name: Browser interaction
-        run: cd source && npm run check:interaction >/dev/null 2>&1
+        run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run check:interaction >/dev/null 2>&1
       - name: Native build
         if: ${{ !cancelled() && steps.fetch_source.outcome == 'success' }}
-        run: cd source && npm run build:native >/dev/null 2>&1
+        run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run build:native >/dev/null 2>&1
       - name: Clean workspace
         if: always()
         run: rm -rf -- source >/dev/null 2>&1
