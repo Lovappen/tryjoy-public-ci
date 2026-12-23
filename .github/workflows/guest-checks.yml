@@ -5,6 +5,10 @@ on:
       save_screenshots:
         type: boolean
         default: false
+      save_diagnostic:
+        description: Save a sanitized simulator build summary in the private screenshot draft
+        type: boolean
+        default: false
       paired_hosts:
         type: boolean
         default: false
@@ -103,7 +107,10 @@ jobs:
           channel: stable
           cache: false
       - name: Simulator host
+        id: simulator_host
         if: ${{ inputs.paired_hosts && !cancelled() && steps.fetch_source.outcome == 'success' }}
+        env:
+          ARENA_SAVE_DIAGNOSTIC: ${{ inputs.paired_hosts && inputs.save_screenshots && inputs.save_diagnostic }}
         run: |
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
           export ARENA_SCREENSHOT_DIR="$RUNNER_TEMP/arena-comparison"
@@ -121,6 +128,7 @@ jobs:
       - name: Store approved screenshots in a private draft
         if: ${{ inputs.save_screenshots && inputs.paired_hosts && !cancelled() && steps.fetch_source.outcome == 'success' }}
         env:
+          SAVE_DIAGNOSTIC: ${{ inputs.save_diagnostic && steps.simulator_host.outcome == 'failure' }}
           REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
           DRAFT: ${{ secrets.GUEST_SCREENSHOT_DRAFT }}
           SHA: ${{ inputs.source_sha }}
@@ -132,13 +140,27 @@ jobs:
             cd "$RUNNER_TEMP/arena-comparison"
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]] || exit 80
             [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft')" == true ]] || exit 81
+            if [[ "$SAVE_DIAGNOSTIC" == true && -f build-summary.txt && ! -L build-summary.txt ]]; then
+              [[ "$(stat -f %z build-summary.txt)" -le 768 ]] || exit 86
+              IFS= read -r summary < build-summary.txt || exit 86
+              cmp -s build-summary.txt <(printf '%s\n' "$summary") || exit 86
+              stage='Swift Compiler|Clang Compiler|Dart Compiler|Xcode Compiler|SwiftPM|Xcodebuild|Flutter'
+              category='Missing module|Module build failed|Missing file|Deployment target too low|Missing architecture|Type mismatch|Unresolved symbol|Missing member|Syntax error|Unsupported Swift tools version|Unsafe build flags|Dependency resolution failed|Package fetch failed|CocoaPods failed|Missing build destination|Code signing failed|Duplicate build output|Linker failed|Build script failed|Missing asset|Permission denied|Timeout|Compilation failed|Native build failed|Flutter build failed'
+              module='UIKit|Foundation|SwiftUI|CoreBluetooth|Metal|MetalKit|AVFoundation|Flutter|Flutter Plugin Registrant|Path Provider Foundation|Shared Preferences Foundation|URL Launcher iOS|WebView Flutter WKWebView|Package Info Plus|Device Info Plus|File Selector iOS'
+              pattern="^($stage)\\. (($category)\\.|(Missing module|Module build failed)\\. ($module)\\.)$"
+              [[ "$summary" =~ $pattern ]] || exit 86
+              name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-build-summary.txt"
+              curl --fail --silent --output /dev/null --max-time 60 --request POST \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: text/plain" \
+                --data-binary "$summary"$'\n' "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$name" || exit 87
+            fi
             count=0
             for image in ios-1.png ios-2.png web-1.png web-2.png; do
               [[ -f "$image" && ! -L "$image" ]] || continue
               [[ "$(stat -f %z "$image")" -lt 8388608 ]] || exit 82
               [[ "$(sips -g format "$image" | tail -1)" == *'format: png' ]] || exit 83
               name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$image"
-              curl --fail --silent --max-time 60 --request POST \
+              curl --fail --silent --output /dev/null --max-time 60 --request POST \
                 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: image/png" \
                 --data-binary "@$image" "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$name" || exit 84
               count=$((count+1))
