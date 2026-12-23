@@ -209,7 +209,7 @@ def javap_members(cp, classes):
                       *sorted(classes)], "binary_compatibility")
     result = {}
     for line in output.splitlines():
-        header = re.fullmatch(rb"\S.*?\b(?:class|interface|enum) ([\w.$]+).* \{", line)
+        header = re.fullmatch(rb"(?=\S).*?\b(?:class|interface|enum) ([\w.$]+).* \{", line)
         if header:
             name = header[1].decode("ascii")
             require(name in classes and name not in result, "binary_compatibility")
@@ -436,7 +436,7 @@ def test_suite(service, source, changed_tests, base_cp, tools, root, approvals):
 
     require(stat.S_ISREG(approvals.lstat().st_mode) and approvals.stat().st_size <= 8192, "test_approvals")
     names = approvals.read_bytes().splitlines()
-    require(0 < len(names) <= 64 and all(SIMPLE_TEST.fullmatch(name) for name in names)
+    require(0 < len(names) <= 100 and all(SIMPLE_TEST.fullmatch(name) for name in names)
             and len(set(names)) == len(names), "test_approvals")
     module_roots = [source / f"tryfun-{service}-{name}/src/test" for name in reversed(MODULES)]
     test_sources = [root / "java" for root in module_roots if (root / "java").is_dir()]

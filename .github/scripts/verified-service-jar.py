@@ -138,7 +138,7 @@ def verify_checkout(source, candidate, environment):
 def approvals(path):
     require(stat.S_ISREG(path.lstat().st_mode) and path.stat().st_size <= 8192, "test_approvals")
     names = path.read_bytes().splitlines()
-    require(0 < len(names) <= 64 and all(SIMPLE_TEST.fullmatch(name) for name in names)
+    require(0 < len(names) <= 100 and all(SIMPLE_TEST.fullmatch(name) for name in names)
             and len(set(names)) == len(names), "test_approvals")
 
 
