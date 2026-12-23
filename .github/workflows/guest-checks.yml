@@ -1,0 +1,57 @@
+name: Guest checks
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Reviewed private source commit
+        required: true
+        type: string
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Fetch pinned source
+        id: fetch_source
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SHA: ${{ inputs.source_sha }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -z "$DEBUG" && "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$TOKEN" ]]
+          mkdir source
+          cd source
+          (
+            git init -q
+            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+          ) >/dev/null 2>&1
+      - name: Contracts
+        run: cd source && npm run check:contracts >/dev/null 2>&1
+      - name: Browser build
+        run: cd source && npm run check:browser >/dev/null 2>&1
+      - name: Browser interaction
+        run: cd source && npm run check:interaction >/dev/null 2>&1
+      - name: Native build
+        if: ${{ !cancelled() && steps.fetch_source.outcome == 'success' }}
+        run: cd source && npm run build:native >/dev/null 2>&1
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- source >/dev/null 2>&1
