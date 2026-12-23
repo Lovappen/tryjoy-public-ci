@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,27 @@ COMMIT_LABEL = "tryfun.git.sha"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SPRING_CORE = re.compile(r"BOOT-INF/lib/spring-core-([0-9]+\.[0-9]+\.[0-9]+(?:\.[A-Za-z0-9]+)?)\.jar")
 MAVEN_CENTRAL = ("repo.maven.apache.org", "repo1.maven.org")
+RUNNER_IMAGE = "docker.io/library/python@sha256:b22e52bebdec5808415a214c52d9d46018095cdd48f998fb547ff481e5c8bbba"
+SIMPLE_TEST = re.compile(rb"[A-Za-z_][A-Za-z_0-9]{0,127}")
+SPRING_TEST_SHA256 = {
+    # Spring Boot 2.6.8 dependency management.
+    "5.3.20": "50a52371fca2701271d52e7a7177572ae92931bbe184497f19a6406236aaf3ab",
+}
+JAVA_FAILURES = frozenset((
+    "arguments", "archive_entry_metadata", "baseline_ancestry", "baseline_id",
+    "binary_compatibility", "boot_classpath_index", "boot_library_compression", "candidate_digest",
+    "class_baseline_mismatch", "class_owner_conflict", "duplicate_java_owner", "duplicate_resource_owner",
+    "duplicate_zip_entry", "fastjson_digest", "fastjson_inventory", "fastjson_version", "git_blob",
+    "git_diff", "git_status", "input_or_archive", "input_path", "java_version", "javac_version",
+    "jdk8_required", "mapper_baseline_mismatch", "mapper_owner_conflict", "missing_compiler_output",
+    "module_jar_identity", "module_jar_inventory", "new_class_already_present", "no_production_changes",
+    "required_test_missing", "signed_overlay_target", "source_compile", "source_path", "spring_test_version",
+    "test_approvals", "test_compile", "test_run", "test_selectors", "timeout", "tool_inventory", "tool_path",
+    "unchanged_entry_digest", "unexpected", "unexpected_compiler_output", "unsafe_checkout_path",
+    "unsafe_test_path", "unsafe_zip_entry", "unsupported_change", "unsupported_file", "unsupported_module",
+    "worktree_blob_mismatch", "worktree_not_clean", "zip_integrity", "zip_inventory", "diff_shape",
+    "replacement_digest", "server_classes_missing", "unsupported_processor",
+))
 
 # SHA-256 of the fixed Maven Central artifacts. Spring Test follows Spring Core in the base JAR.
 TOOLS = (
@@ -80,35 +103,18 @@ def fetch(url, output, limit):
     ).returncode == 0
 
 
-def fetch_tool(directory, group, artifact, version, sha256=None):
+def fetch_tool(directory, group, artifact, version, sha256):
     filename = f"{artifact}-{version}.jar"
     relative = f"{group.replace('.', '/')}/{artifact}/{version}/{filename}"
     partial = directory / f"{filename}.part"
-    checksum = directory / "checksum.part"
     for host in MAVEN_CENTRAL:
         url = f"https://{host}/maven2/{relative}"
         partial.unlink(missing_ok=True)
-        checksum.unlink(missing_ok=True)
-        algorithm = "sha256"
-        expected = sha256
-        if expected is None:
-            # Older Spring releases publish only the SHA-1 checksum on Maven Central.
-            if fetch(url + ".sha256", checksum, 512):
-                width = 64
-            elif fetch(url + ".sha1", checksum, 512):
-                algorithm, width = "sha1", 40
-            else:
-                continue
-            value = checksum.read_bytes().strip()
-            if not re.fullmatch(rb"[0-9a-fA-F]{%d}" % width, value):
-                continue
-            expected = value.decode("ascii").lower()
         if fetch(url, partial, 12 * 1024 * 1024):
             with partial.open("rb") as stream:
-                actual = hashlib.file_digest(stream, algorithm).hexdigest()
-            if actual == expected:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual == sha256:
                 partial.rename(directory / filename)
-                checksum.unlink(missing_ok=True)
                 return
     raise VerificationError(f"maven_{artifact}")
 
@@ -117,6 +123,7 @@ def spring_version():
     with zipfile.ZipFile("base.jar") as archive:
         versions = [match[1] for name in archive.namelist() if (match := SPRING_CORE.fullmatch(name))]
     require(len(versions) == 1, "spring_core_inventory")
+    require(versions[0] in SPRING_TEST_SHA256, "spring_test_not_pinned")
     return versions[0]
 
 
@@ -128,22 +135,104 @@ def verify_checkout(source, candidate, environment):
     require(head.returncode == 0 and head.stdout.strip() == candidate.encode("ascii"), "candidate_checkout")
 
 
+def approvals(path):
+    require(stat.S_ISREG(path.lstat().st_mode) and path.stat().st_size <= 8192, "test_approvals")
+    names = path.read_bytes().splitlines()
+    require(0 < len(names) <= 64 and all(SIMPLE_TEST.fullmatch(name) for name in names)
+            and len(set(names)) == len(names), "test_approvals")
+
+
+def verified_diagnostics(log):
+    log.seek(0)
+    require(os.fstat(log.fileno()).st_size <= 16384, "java_diagnostics")
+    digests = []
+    for line in log.read().splitlines():
+        digest = re.fullmatch(rb"overlay_digest=([a-f0-9]{64})", line)
+        if digest:
+            digests.append(digest[1].decode("ascii"))
+            continue
+        failure = re.fullmatch(rb"overlay failed stage=([a-z_]+)", line)
+        if (line == b"overlay verified"
+                or re.fullmatch(rb"test_run (?:passed|failed_test)=[1-9][0-9]{0,5}", line)
+                or re.fullmatch(rb"(?:source|test)_compile file=[1-9][0-9]{0,3} line=[1-9][0-9]{0,6}", line)
+                or failure and failure[1].decode("ascii") in JAVA_FAILURES):
+            report(line.decode("ascii"))
+    return digests
+
+
+def container_overlay(service, baseline, source, directory, tools, tests, environment):
+    jdk = Path(environment["JAVA_HOME"]).resolve(strict=True)
+    require((jdk / "bin" / "java").is_file() and (jdk / "bin" / "javac").is_file(), "jdk_path")
+    work = directory / "work"
+    work.mkdir()
+    container_id = directory / "container.id"
+    docker_env = {"PATH": environment["PATH"], "HOME": str(directory), "LANG": "C.UTF-8"}
+    pulled = subprocess.run(["docker", "pull", "--platform", "linux/amd64", RUNNER_IMAGE],
+                            env=docker_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=240, check=False)
+    require(pulled.returncode == 0, "java_container_pull")
+    command = [
+        "docker", "run", "--rm", "--pull=never", "--platform", "linux/amd64", "--cidfile", str(container_id),
+        "--network", "none", "--log-driver", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--read-only", "--user", f"{os.getuid()}:{os.getgid()}", "--pids-limit", "512",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", "--workdir", "/work",
+        "--env", "HOME=/tmp", "--env", "GIT_OPTIONAL_LOCKS=0", "--env", "JAVA_HOME=/jdk",
+        "--env", "PATH=/jdk/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8",
+    ]
+    for path, target, access in (
+        (source, "/source", "readonly"),
+        (tests, "/approved-tests.txt", "readonly"),
+        (jdk, "/jdk", "readonly"),
+        (SCRIPTS, "/scripts", "readonly"),
+        (tools, "/tools", "readonly"),
+        (Path("base.jar").resolve(), "/base.jar", "readonly"),
+        (work, "/work", ""),
+    ):
+        require("," not in str(path), "java_mount_path")
+        mode = f",{access}" if access else ""
+        command.extend(("--mount", f"type=bind,src={path},dst={target}{mode}"))
+    command.extend((
+        RUNNER_IMAGE, "bash", "-c", 'exec 3>&1; exec python3 "$@"', "overlay",
+        "/scripts/verified-java-overlay.py", "--service", service, "--baseline", baseline,
+        "--source", "/source", "--jar", "/base.jar", "--output", "/work/patched.jar",
+        "--tools", "/tools", "--approved-tests", "/approved-tests.txt",
+    ))
+    try:
+        with tempfile.TemporaryFile(dir=directory) as log:
+            result = subprocess.run(command, env=docker_env, stdout=log, stderr=subprocess.DEVNULL,
+                                    timeout=1200, check=False)
+            digests = verified_diagnostics(log)
+        require(result.returncode == 0, "java_overlay")
+        require(len(digests) == 1, "java_output_digest")
+    finally:
+        if container_id.is_file():
+            cid = container_id.read_text().strip()
+            if re.fullmatch(r"[0-9a-f]{64}", cid):
+                subprocess.run(["docker", "rm", "-f", cid], env=docker_env, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=30, check=False)
+    patched = work / "patched.jar"
+    metadata = patched.lstat()
+    require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+            and 0 < metadata.st_size <= 1024 * 1024 * 1024, "java_output")
+    with patched.open("rb") as built, Path("patched.jar").open("xb") as output:
+        require(hashlib.file_digest(built, "sha256").hexdigest() == digests[0], "java_output_digest")
+        built.seek(0)
+        shutil.copyfileobj(built, output)
+
+
 def patch_service(service, baseline, candidate, source, environment):
     spring = spring_version()
+    tests = Path("approved-tests.txt").absolute()
+    approvals(tests)
     with tempfile.TemporaryDirectory(prefix=".verified-service-", dir=Path.cwd()) as temporary:
         directory = Path(temporary)
-        fetch_tool(directory, "org.springframework", "spring-test", spring)
+        tools = directory / "tools"
+        tools.mkdir()
+        fetch_tool(tools, "org.springframework", "spring-test", spring, SPRING_TEST_SHA256[spring])
         for tool in TOOLS:
-            fetch_tool(directory, *tool)
+            fetch_tool(tools, *tool)
         report("STATUS: Java overlay tools verified")
-        result = subprocess.run(
-            [sys.executable, str(SCRIPTS / "verified-java-overlay.py"), "--service", service,
-             "--baseline", baseline, "--source", str(source), "--jar", "base.jar",
-             "--output", "patched.jar", "--tools", str(directory)],
-            env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(3,),
-            timeout=1200, check=False,
-        )
-        require(result.returncode == 0, "java_overlay")
+        container_overlay(service, baseline, source, directory, tools, tests, environment)
         verify_checkout(source, candidate, environment)
 
 
