@@ -1,0 +1,90 @@
+name: Verify private candidate
+run-name: Verify ${{ inputs.component }} / ${{ inputs.approval }} / relay=${{ inputs.relay }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        type: choice
+        required: true
+        options: [game, admin, web]
+      approval:
+        description: SHA-256 of the reviewed private build specification
+        type: string
+        required: true
+      relay:
+        description: Hand off verified bytes to the private registry
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verified-candidate-${{ inputs.component }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1 && github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SERVICE: ${{ inputs.component }}
+      APPROVAL: ${{ inputs.approval }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        if: inputs.component != 'web'
+        with:
+          distribution: temurin
+          java-version: '8'
+      - name: Bind the approved private specification
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          APPROVED_SPEC: ${{ secrets[format('VERIFIED_{0}_SPEC', inputs.component)] }}
+        run: bash .github/scripts/verified-candidate.sh spec
+      - name: Fetch reviewed revision
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: bash .github/scripts/verified-candidate.sh source
+      - name: Fetch immutable service package
+        if: inputs.component != 'web'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY_USER: ${{ secrets.VERIFIED_TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PULL_TOKEN || secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/verified-candidate.sh baseline
+      - name: Compile and test offline
+        if: inputs.component != 'web'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+        run: bash .github/scripts/verified-candidate.sh java
+      - name: Build and exercise web UI offline
+        if: inputs.component == 'web'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+        run: bash .github/scripts/verified-web-dist.sh
+      - name: Verify a private transfer by digest before promoting it
+        if: inputs.relay
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY_USER: ${{ secrets.VERIFIED_TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/verified-candidate.sh relay
+      - name: Remove private workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/candidate" >/dev/null 2>&1
