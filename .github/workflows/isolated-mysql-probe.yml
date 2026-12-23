@@ -1,0 +1,66 @@
+name: Run isolated MySQL probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: SHA-256 of the approved private probe specification
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isolated-mysql-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1 && github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      APPROVAL: ${{ inputs.approval }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Bind reviewed probe inputs
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          APPROVED_SPEC: ${{ secrets.ISOLATED_MYSQL_PROBE_SPEC }}
+        run: bash .github/scripts/isolated-mysql-probe.sh spec
+      - name: Fetch private source and fixture
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: bash .github/scripts/isolated-mysql-probe.sh source
+      - name: Extract packaged service from immutable registry image
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY_USER: ${{ secrets.VERIFIED_TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PULL_TOKEN || secrets.TCR_PUSH_TOKEN }}
+        run: bash .github/scripts/isolated-mysql-probe.sh package
+      - name: Run fixture in an isolated network namespace
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+        run: bash .github/scripts/isolated-mysql-probe.sh probe
+      - name: Remove private workspace and containers
+        if: always()
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+        run: bash .github/scripts/isolated-mysql-probe.sh cleanup
