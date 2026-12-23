@@ -150,7 +150,7 @@ jobs:
               pattern="^($stage)\\. (($category)\\.|(Missing module|Module build failed)\\. ($module)\\.)$"
               [[ "$summary" =~ $pattern ]] || exit 86
               name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-build-summary.txt"
-              curl --fail --silent --max-time 60 --request POST \
+              curl --fail --silent --output /dev/null --max-time 60 --request POST \
                 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: text/plain" \
                 --data-binary "$summary"$'\n' "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$name" || exit 87
             fi
@@ -160,7 +160,7 @@ jobs:
               [[ "$(stat -f %z "$image")" -lt 8388608 ]] || exit 82
               [[ "$(sips -g format "$image" | tail -1)" == *'format: png' ]] || exit 83
               name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$image"
-              curl --fail --silent --max-time 60 --request POST \
+              curl --fail --silent --output /dev/null --max-time 60 --request POST \
                 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: image/png" \
                 --data-binary "@$image" "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$name" || exit 84
               count=$((count+1))
