@@ -21,6 +21,10 @@ import zipfile
 HOST = "ccr.ccs.tencentyun.com"
 MISSION_REV90_BASE = "sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92"
 MISSION_REV90_SOURCE = "fc81045a2af018f69d6817b1b84b88f8cf271c28"
+VERIFIED_SERVICE_BASE_HASHES = {
+    "meta-game": "0b111ab01611fafa5d89944307e7661321dbe73c13ab63c7a35e27a6e3c68b48",
+    "meta-admin": "93f976f92352ac9626292df084df4e9e127701cfc3f58013fa73fb57af80c840",
+}
 PROD_CANDIDATE_BASE_HASHES = {
     "meta-app": ("2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4",),
     "meta-game": ("4381f26afe086e44d2fcba23093e3e98f409a9fec099f2ef44c0269e8544faec",),
@@ -544,7 +548,8 @@ def execution_context(mode, run_id):
 
 def run(stage, args, config_path):
     base = BASE
-    prod_candidate = args[:1] == ["--prod-candidate"]
+    verified_service = args[:1] == ["--verified-service"]
+    prod_candidate = verified_service or args[:1] == ["--prod-candidate"]
     app = prod_candidate or args[:1] == ["--app-base"]
     if app:
         require(len(args) == 9 and matches(DIGEST, args[1]), "DIGEST_FORMAT")
@@ -562,7 +567,11 @@ def run(stage, args, config_path):
         namespace = HOST + "/tryjoy/"
         require(repo.startswith(namespace))
         service = repo[len(namespace):]
-        if mission_rev90:
+        if verified_service:
+            actual = hashlib.sha256(base.encode("ascii")).hexdigest()
+            require(hmac.compare_digest(actual, VERIFIED_SERVICE_BASE_HASHES.get(service, "")))
+            tag = "verified-{}-{}".format(source_sha, run_id)
+        elif mission_rev90:
             require(source_sha == MISSION_REV90_SOURCE)
             tag = f"mission-rev90-{source_sha}-{run_id}"
         else:

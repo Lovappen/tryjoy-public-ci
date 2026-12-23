@@ -150,7 +150,7 @@ def patch_jar():
                         require(sha(before) == sha(after), "Unrelated entry content changed")
 
 
-def prepare_layer(module, jar):
+def prepare_layer(module, jar, transform=patch_jar):
     with tarfile.open("service.tar", "r:") as app:
         jars = app.getmembers()
         require(len(jars) == 1 and jars[0].name == jar and jars[0].isfile(),
@@ -159,7 +159,7 @@ def prepare_layer(module, jar):
         require(not metadata.pax_headers and not metadata.sparse, "Unsupported file metadata")
         with app.extractfile(metadata) as source, open("base.jar", "wb") as output:
             shutil.copyfileobj(source, output)
-    patch_jar()
+    transform()
     metadata.name = f"home/webapps/{module}/{jar}"
     metadata.size = Path("patched.jar").stat().st_size
     with tarfile.open("layer.tar", "w", format=tarfile.USTAR_FORMAT) as layer, open("patched.jar", "rb") as jar:
@@ -204,7 +204,7 @@ def extract_saved_config(digest):
             Path("base-config.json").write_bytes(stream.read())
 
 
-def prepare_image(module, jar):
+def prepare_image(module, jar, transform=patch_jar, history="Replace the nested Fastjson dependency with version 1.2.84"):
     config_type = "application/vnd.docker.container.image.v1+json"
     layer_type = "application/vnd.docker.image.rootfs.diff.tar.gzip"
     manifest_type = "application/vnd.docker.distribution.manifest.v2+json"
@@ -221,10 +221,10 @@ def prepare_image(module, jar):
             "Unsupported layer layout")
     require(len([entry for entry in config["history"] if not entry.get("empty_layer")]) == len(manifest["layers"]),
             "Inconsistent base history")
-    raw_digest = prepare_layer(module, jar)
+    raw_digest = prepare_layer(module, jar, transform)
     target_config = copy.deepcopy(config)
     target_config["rootfs"]["diff_ids"].append(raw_digest)
-    target_config["history"].append({"created_by": "Replace the nested Fastjson dependency with version 1.2.84"})
+    target_config["history"].append({"created_by": history})
     Path("config.json").write_bytes(json.dumps(target_config, separators=(",", ":")).encode())
     manifest["config"] = descriptor(Path("config.json"), config_type)
     manifest["layers"].append(descriptor(Path("layer.tar.gz"), layer_type))
