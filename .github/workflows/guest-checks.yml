@@ -2,6 +2,9 @@ name: Guest checks
 on:
   workflow_dispatch:
     inputs:
+      paired_hosts:
+        type: boolean
+        default: false
       include_assets:
         type: boolean
         default: false
@@ -13,8 +16,8 @@ permissions: {}
 jobs:
   check:
     if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    runs-on: ${{ inputs.paired_hosts && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -34,11 +37,12 @@ jobs:
           set -euo pipefail
           umask 077
           [[ -z "$DEBUG" && "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$TOKEN" ]]
+          [[ "${{ inputs.paired_hosts }}" != true || "${{ inputs.include_assets }}" != true ]]
           mkdir source
           cd source
           (
             git init -q
-            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
             git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
               -c protocol.file.allow=never -c protocol.ext.allow=never \
               fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA"
@@ -64,7 +68,7 @@ jobs:
             git init -q
             git remote add origin "https://github.com/$REPO.git"
             printf '%s\n' "$PATHS" | git sparse-checkout set --stdin
-            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
             git fetch -q --depth=1 --filter=blob:none --no-tags origin "$SHA"
             [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
@@ -88,6 +92,29 @@ jobs:
       - name: Native build
         if: ${{ !cancelled() && steps.fetch_source.outcome == 'success' }}
         run: unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH && cd source && npm run build:native >/dev/null 2>&1
+      - name: Prepare simulator toolchain
+        if: ${{ inputs.paired_hosts && !cancelled() && steps.fetch_source.outcome == 'success' }}
+        uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: false
+      - name: Simulator host
+        if: ${{ inputs.paired_hosts && !cancelled() && steps.fetch_source.outcome == 'success' }}
+        run: |
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          export ARENA_SCREENSHOT_DIR="$RUNNER_TEMP/arena-comparison"
+          mkdir -p "$ARENA_SCREENSHOT_DIR"
+          cd source
+          npm run check:simulator >/dev/null 2>&1
+      - name: Browser host
+        if: ${{ inputs.paired_hosts && !cancelled() && steps.fetch_source.outcome == 'success' }}
+        run: |
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          export ARENA_SCREENSHOT_DIR="$RUNNER_TEMP/arena-comparison"
+          mkdir -p "$ARENA_SCREENSHOT_DIR"
+          cd source
+          npm run check:webhost >/dev/null 2>&1
       - name: Clean workspace
         if: always()
-        run: rm -rf -- source "$RUNNER_TEMP/input" "$RUNNER_TEMP/input.zip" >/dev/null 2>&1
+        run: rm -rf -- source "$RUNNER_TEMP/arena-comparison" "$RUNNER_TEMP/input" "$RUNNER_TEMP/input.zip" >/dev/null 2>&1
