@@ -1,0 +1,87 @@
+name: Format private Dart change
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      base_sha:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  format:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
+      BRANCH: ${{ vars.ISOLATED_DART_BRANCH }}
+      SHA: ${{ inputs.source_sha }}
+      BASE: ${{ inputs.base_sha }}
+    steps:
+      - name: Fetch pinned revisions
+        env:
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          HOST: ${{ runner.environment }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == github-hosted && -z "$DEBUG" && -n "$TOKEN" ]]
+          [[ "$SOURCE" =~ ^Lovappen/[A-Za-z0-9_.-]+$ && "$BRANCH" =~ ^codex/[a-z0-9-]+$ ]]
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$BASE" =~ ^[a-f0-9]{40}$ ]]
+          mkdir "$RUNNER_TEMP/repo"
+          cd "$RUNNER_TEMP/repo"
+          {
+            git init -q
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              fetch -q --no-tags --depth=30 "https://github.com/$SOURCE.git" "refs/heads/$BRANCH"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git merge-base --is-ancestor "$BASE" "$SHA"
+            git -c core.hooksPath=/dev/null checkout -q --detach "$SHA"
+          } >/dev/null 2>&1
+      - name: Format changed Dart files offline
+        run: |
+          set -euo pipefail
+          image=dart@sha256:cc4d50f840b502dde7068fca505efedad0802817b15b78218b4512396717464a
+          docker pull -q "$image" >/dev/null
+          cd "$RUNNER_TEMP/repo"
+          {
+            mapfile -d '' files < <(git diff --name-only --diff-filter=AM -z "$BASE" "$SHA" -- '*.dart')
+            (( ${#files[@]} > 0 && ${#files[@]} <= 50 ))
+            for path in "${files[@]}"; do
+              [[ "$path" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*\.dart$ && -f "$path" && ! -L "$path" ]]
+            done
+            docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+              --user "$(id -u):$(id -g)" --pids-limit 128 --memory 3g --log-driver none \
+              --env HOME=/tmp --env DART_SUPPRESS_ANALYTICS=true \
+              --mount "type=bind,source=$RUNNER_TEMP/repo,target=/work" --workdir /work \
+              --entrypoint dart "$image" format --page-width 120 "${files[@]}"
+            git add -- "${files[@]}"
+            if git diff --cached --quiet; then exit 0; fi
+            git config user.name LincolnTryJoy
+            git config user.email Lincoln@tryjoy.com
+            [[ "$(git var GIT_AUTHOR_IDENT)" == 'LincolnTryJoy <Lincoln@tryjoy.com> '* ]]
+            [[ "$(git var GIT_COMMITTER_IDENT)" == 'LincolnTryJoy <Lincoln@tryjoy.com> '* ]]
+            git -c core.hooksPath=/dev/null commit -qm 'Format changed Dart sources at width 120'
+          } >/dev/null 2>&1
+      - name: Fast-forward the private candidate only
+        env:
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/repo"
+          [[ "$(git rev-parse HEAD)" != "$SHA" ]] || exit 0
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+            -c core.hooksPath=/dev/null push -q "https://github.com/$SOURCE.git" \
+            "HEAD:refs/heads/$BRANCH" >/dev/null 2>&1
+      - name: Clean private checkout
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/repo" >/dev/null 2>&1
