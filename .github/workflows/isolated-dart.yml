@@ -69,11 +69,12 @@ jobs:
           set -euo pipefail
           image=dart@sha256:cc4d50f840b502dde7068fca505efedad0802817b15b78218b4512396717464a
           docker pull -q "$image" >/dev/null
+          cp -a "$RUNNER_TEMP/source" "$RUNNER_TEMP/check"
           status=0
           docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
             --user "$(id -u):$(id -g)" --pids-limit 128 --memory 3g --log-driver none \
             --env HOME=/tmp --env DART_SUPPRESS_ANALYTICS=true \
-            --mount "type=bind,source=$RUNNER_TEMP/source,target=/work" --workdir /work \
+            --mount "type=bind,source=$RUNNER_TEMP/check,target=/work" --workdir /work \
             --entrypoint /bin/bash "$image" tools/ci/isolated_dart.sh >/dev/null 2>&1 || status=$?
           case "$status" in
             0) echo "Regression and formatting passed" ;;
@@ -146,4 +147,4 @@ jobs:
             local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1
       - name: Clean private checkout
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" >/dev/null 2>&1
+        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/check" "$RUNNER_TEMP/private-pub" >/dev/null 2>&1
