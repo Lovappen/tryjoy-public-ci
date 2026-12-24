@@ -84,28 +84,36 @@ jobs:
       - name: Resolve mobile dependencies
         if: inputs.flutter
         env:
+          SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
           TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
           PUB_CACHE: ${{ runner.temp }}/private-pub
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          [[ "$APP_PATH" =~ ^[a-zA-Z0-9_-]+$ ]]
-          cd "$RUNNER_TEMP/source"
+          fail() { echo "Pinned dependencies: $1"; exit 1; }
+          [[ "$SOURCE" =~ ^Lovappen/[A-Za-z0-9_.-]+$ && "$APP_PATH" =~ ^[a-zA-Z0-9_-]+$ && -n "$TOKEN" ]] ||
+            fail "invalid configuration"
+          cd "$RUNNER_TEMP/source" 2>/dev/null || fail "checkout unavailable"
+          GH_TOKEN="$TOKEN" gh release download mobile-online-deps-3289 --repo "$SOURCE" \
+            -p pinned.tar.gz -D "$RUNNER_TEMP" >/dev/null 2>&1 || fail "download failed"
+          unset TOKEN
           {
-            GH_TOKEN="$TOKEN" gh release download mobile-online-deps-3289 --repo "$SOURCE" -p pinned.tar.gz -D "$RUNNER_TEMP"
-            unset TOKEN
-            digest=$(cut -d' ' -f1 tools/online/deps.sha256)
-            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
-            [[ "$(sha256sum "$RUNNER_TEMP/pinned.tar.gz" | cut -d' ' -f1)" == "$digest" ]]
-            mkdir .online-deps
-            tar -xzf "$RUNNER_TEMP/pinned.tar.gz" -C .online-deps
-            cd "$APP_PATH"
-            cp pubspec.release.yaml pubspec.yaml
-            cp pubspec.release.lock pubspec.lock
+            digest=$(cut -d' ' -f1 tools/online/deps.sha256) &&
+              [[ "$digest" =~ ^[a-f0-9]{64}$ ]] &&
+              [[ "$(sha256sum "$RUNNER_TEMP/pinned.tar.gz" | cut -d' ' -f1)" == "$digest" ]]
+          } >/dev/null 2>&1 || fail "checksum verification failed"
+          {
+            mkdir .online-deps &&
+              tar -xzf "$RUNNER_TEMP/pinned.tar.gz" -C .online-deps
+          } >/dev/null 2>&1 || fail "extraction failed"
+          {
+            cd "$APP_PATH" &&
+              cp pubspec.release.yaml pubspec.yaml &&
+              cp pubspec.release.lock pubspec.lock &&
             cp ../tools/online/overrides.yaml pubspec_overrides.yaml
-          } >/dev/null 2>&1
-          flutter pub get --no-example >/dev/null 2>&1 || { echo "Pinned resolution failed"; exit 1; }
+          } >/dev/null 2>&1 || fail "manifest setup failed"
+          flutter pub get --no-example >/dev/null 2>&1 || fail "package resolution failed"
       - name: Exercise mobile integration without production services
         if: inputs.flutter
         env:
