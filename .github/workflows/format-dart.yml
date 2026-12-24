@@ -55,14 +55,21 @@ jobs:
           {
             mapfile -d '' files < <(git diff --name-only --diff-filter=AM -z "$BASE" "$SHA" -- '*.dart')
             (( ${#files[@]} > 0 && ${#files[@]} <= 50 ))
+            mkdir "$RUNNER_TEMP/format"
             for path in "${files[@]}"; do
               [[ "$path" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*\.dart$ && -f "$path" && ! -L "$path" ]]
+              cp --parents -- "$path" "$RUNNER_TEMP/format/"
             done
             docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
               --user "$(id -u):$(id -g)" --pids-limit 128 --memory 3g --log-driver none \
               --env HOME=/tmp --env DART_SUPPRESS_ANALYTICS=true \
-              --mount "type=bind,source=$RUNNER_TEMP/repo,target=/work" --workdir /work \
+              --mount "type=bind,source=$RUNNER_TEMP/format,target=/work" --workdir /work \
               --entrypoint dart "$image" format --page-width 120 "${files[@]}"
+            for path in "${files[@]}"; do
+              file="$RUNNER_TEMP/format/$path"
+              [[ -f "$file" && "$(realpath "$file")" == "$file" ]]
+              cat "$file" > "$path"
+            done
             git add -- "${files[@]}"
             if git diff --cached --quiet; then exit 0; fi
             git config user.name LincolnTryJoy
@@ -79,9 +86,10 @@ jobs:
           cd "$RUNNER_TEMP/repo"
           [[ "$(git rev-parse HEAD)" != "$SHA" ]] || exit 0
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          [[ "$(git rev-parse HEAD^)" == "$SHA" ]]
           git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
-            -c core.hooksPath=/dev/null push -q "https://github.com/$SOURCE.git" \
+            -c core.hooksPath=/dev/null push -q --force-with-lease="refs/heads/$BRANCH:$SHA" "https://github.com/$SOURCE.git" \
             "HEAD:refs/heads/$BRANCH" >/dev/null 2>&1
       - name: Clean private checkout
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/repo" >/dev/null 2>&1
+        run: rm -rf -- "$RUNNER_TEMP/repo" "$RUNNER_TEMP/format" >/dev/null 2>&1
