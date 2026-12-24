@@ -23,6 +23,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Set up pinned Flutter
+        if: inputs.flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: false
+          pub-cache: false
+      - name: Prepare isolated Flutter test runtime
+        if: inputs.flutter
+        run: |
+          set -euo pipefail
+          flutter precache --linux >/dev/null 2>&1
+          docker build -q -t local-flutter-test - >/dev/null 2>&1 <<'DOCKERFILE'
+          FROM ubuntu:24.04
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends git curl unzip xz-utils libglu1-mesa libgtk-3-0 libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
       - name: Fetch exact private revision
         env:
           SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
@@ -63,14 +80,6 @@ jobs:
             42) echo "Regression passed, formatting differs"; exit 1 ;;
             *) echo "Private check failed"; exit 1 ;;
           esac
-      - name: Set up pinned Flutter
-        if: inputs.flutter
-        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
-        with:
-          flutter-version: '3.35.7'
-          channel: stable
-          cache: false
-          pub-cache: false
       - name: Resolve mobile dependencies
         if: inputs.flutter
         env:
@@ -100,7 +109,16 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/source"
-          sudo --preserve-env=PUB_CACHE unshare --net -- bash -c 'ip link set lo up && exec sudo -u runner --preserve-env=PUB_CACHE -- env PATH="$1" bash tools/ci/flutter_regression.sh' bash "$PATH" >/dev/null 2>&1
+          sdk=$(dirname "$(dirname "$(realpath "$(command -v flutter)")")")
+          docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+            --user "$(id -u):$(id -g)" --pids-limit 512 --memory 6g --log-driver none \
+            --env HOME=/tmp --env CI=true --env PUB_CACHE --env FLUTTER_SUPPRESS_ANALYTICS=true \
+            --env PATH="$sdk/bin:/usr/bin:/bin" --env GIT_CONFIG_COUNT=1 \
+            --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0="$sdk" \
+            --mount "type=bind,source=$sdk,target=$sdk" \
+            --mount "type=bind,source=$PUB_CACHE,target=$PUB_CACHE" \
+            --mount "type=bind,source=$PWD,target=$PWD" --workdir "$PWD" \
+            local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1
       - name: Clean private checkout
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" >/dev/null 2>&1
