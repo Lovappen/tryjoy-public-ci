@@ -69,11 +69,12 @@ jobs:
           set -euo pipefail
           image=dart@sha256:cc4d50f840b502dde7068fca505efedad0802817b15b78218b4512396717464a
           docker pull -q "$image" >/dev/null
+          cp -a "$RUNNER_TEMP/source" "$RUNNER_TEMP/check"
           status=0
           docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
             --user "$(id -u):$(id -g)" --pids-limit 128 --memory 3g --log-driver none \
             --env HOME=/tmp --env DART_SUPPRESS_ANALYTICS=true \
-            --mount "type=bind,source=$RUNNER_TEMP/source,target=/work" --workdir /work \
+            --mount "type=bind,source=$RUNNER_TEMP/check,target=/work" --workdir /work \
             --entrypoint /bin/bash "$image" tools/ci/isolated_dart.sh >/dev/null 2>&1 || status=$?
           case "$status" in
             0) echo "Regression and formatting passed" ;;
@@ -94,14 +95,39 @@ jobs:
           {
             cp pubspec.release.yaml pubspec.yaml
             cp pubspec.release.lock pubspec.lock
-            export GIT_CONFIG_COUNT=2
-            export GIT_CONFIG_KEY_0=url.https://github.com/Lovappen/.insteadOf
-            export GIT_CONFIG_VALUE_0=git@Lovappen.github.com:Lovappen/
-            export GIT_CONFIG_KEY_1=http.https://github.com/Lovappen/.extraHeader
-            export GIT_CONFIG_VALUE_1="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-            unset TOKEN
-            flutter pub get
+            export GIT_CONFIG_COUNT=3
+            export GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_0=git@github.com:
+            export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=git@Lovappen.github.com:
+            export GIT_CONFIG_KEY_2=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_2=ssh://git@github.com/
+            export GIT_ASKPASS="$RUNNER_TEMP/askpass"
+            cat > "$GIT_ASKPASS" <<'SCRIPT'
+          #!/bin/sh
+          case "$1" in
+            "Username for 'https://github.com':"*) echo x-access-token ;;
+            "Password for 'https://x-access-token@github.com':"*) printf '%s\n' "$TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SCRIPT
+            chmod 700 "$GIT_ASKPASS"
           } >/dev/null 2>&1
+          log="$RUNNER_TEMP/resolution.log"
+          trap 'rm -f "$log" "$GIT_ASKPASS"' EXIT
+          if ! flutter pub get >"$log" 2>&1; then
+            if grep -Eqi 'repository not found|authentication failed|could not read Username|403 forbidden|permission denied' "$log"; then
+              echo "Dependency access denied"
+            elif grep -Eqi 'cannot find a git ref|not our ref|unknown revision|not a valid object' "$log"; then
+              echo "Pinned dependency revision unavailable"
+            elif grep -Eqi 'no pubspec|does not exist|could not find a file|could not find package' "$log"; then
+              echo "Dependency path unavailable"
+            elif grep -Eqi 'git error|git clone|fatal:' "$log"; then
+              echo "Dependency transport failure"
+            elif grep -Eqi 'version solving failed|requires SDK' "$log"; then
+              echo "Dependency constraints incompatible"
+            else
+              echo "Dependency setup failed"
+            fi
+            exit 1
+          fi
       - name: Exercise mobile integration without production services
         if: inputs.flutter
         env:
@@ -121,4 +147,4 @@ jobs:
             local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1
       - name: Clean private checkout
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" >/dev/null 2>&1
+        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/check" "$RUNNER_TEMP/private-pub" >/dev/null 2>&1
