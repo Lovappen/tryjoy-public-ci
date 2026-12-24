@@ -123,6 +123,7 @@ jobs:
       - name: Exercise mobile integration without production services
         if: inputs.flutter
         env:
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
           PUB_CACHE: ${{ runner.temp }}/private-pub
         run: |
           set -euo pipefail
@@ -141,6 +142,13 @@ jobs:
             --mount "type=bind,source=$PWD,target=$PWD" --workdir "$PWD" \
             local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1 || {
               status=$?
+              marker="$PWD/$APP_PATH/.mobile-status"
+              if [[ "$APP_PATH" =~ ^[A-Za-z0-9_-]+$ && -f "$marker" && ! -L "$marker" && "$(realpath "$marker")" == "$marker" ]]; then
+                summary=$(head -c 16 "$marker" 2>/dev/null || true)
+                if [[ "$summary" =~ ^[0-9]{1,4}[[:blank:]][0-9]{1,4}[[:blank:]][0-9]{1,4}$ ]]; then
+                  echo "Mobile test location and category $summary"
+                fi
+              fi
               case "$status" in
                 31) echo "Mobile compilation failed" ;;
                 32) echo "Mobile assertion failed" ;;
@@ -155,6 +163,7 @@ jobs:
                 44|54) echo "Mobile suite $((status / 10 - 3)) runtime startup failed" ;;
                 45|55) echo "Mobile suite $((status / 10 - 3)) test loading failed" ;;
                 46|56) echo "Mobile suite $((status / 10 - 3)) unclassified failure" ;;
+                [6-9][0-9]|1[01][0-9]) echo "Mobile failure category $status" ;;
                 125|126|127) echo "Mobile container could not start" ;;
                 137) echo "Mobile container was terminated" ;;
                 *) echo "Mobile test process failed" ;;
