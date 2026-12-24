@@ -91,43 +91,21 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$APP_PATH" =~ ^[a-zA-Z0-9_-]+$ ]]
-          cd "$RUNNER_TEMP/source/$APP_PATH"
+          cd "$RUNNER_TEMP/source"
           {
+            GH_TOKEN="$TOKEN" gh release download mobile-online-deps-3289 --repo "$SOURCE" -p pinned.tar.gz -D "$RUNNER_TEMP"
+            unset TOKEN
+            digest=$(cut -d' ' -f1 tools/online/deps.sha256)
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$(sha256sum "$RUNNER_TEMP/pinned.tar.gz" | cut -d' ' -f1)" == "$digest" ]]
+            mkdir .online-deps
+            tar -xzf "$RUNNER_TEMP/pinned.tar.gz" -C .online-deps
+            cd "$APP_PATH"
             cp pubspec.release.yaml pubspec.yaml
             cp pubspec.release.lock pubspec.lock
-            export GIT_CONFIG_COUNT=3
-            export GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_0=git@github.com:
-            export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=git@Lovappen.github.com:
-            export GIT_CONFIG_KEY_2=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_2=ssh://git@github.com/
-            export GIT_ASKPASS="$RUNNER_TEMP/askpass"
-            cat > "$GIT_ASKPASS" <<'SCRIPT'
-          #!/bin/sh
-          case "$1" in
-            "Username for 'https://github.com':"*) echo x-access-token ;;
-            "Password for 'https://x-access-token@github.com':"*) printf '%s\n' "$TOKEN" ;;
-            *) exit 1 ;;
-          esac
-          SCRIPT
-            chmod 700 "$GIT_ASKPASS"
+            cp ../tools/online/overrides.yaml pubspec_overrides.yaml
           } >/dev/null 2>&1
-          log="$RUNNER_TEMP/resolution.log"
-          trap 'rm -f "$log" "$GIT_ASKPASS"' EXIT
-          if ! flutter pub get >"$log" 2>&1; then
-            if grep -Eqi 'repository not found|authentication failed|could not read Username|403 forbidden|permission denied' "$log"; then
-              echo "Dependency access denied"
-            elif grep -Eqi 'cannot find a git ref|not our ref|unknown revision|not a valid object' "$log"; then
-              echo "Pinned dependency revision unavailable"
-            elif grep -Eqi 'no pubspec|does not exist|could not find a file|could not find package' "$log"; then
-              echo "Dependency path unavailable"
-            elif grep -Eqi 'git error|git clone|fatal:' "$log"; then
-              echo "Dependency transport failure"
-            elif grep -Eqi 'version solving failed|requires SDK' "$log"; then
-              echo "Dependency constraints incompatible"
-            else
-              echo "Dependency setup failed"
-            fi
-            exit 1
-          fi
+          flutter pub get --no-example >/dev/null 2>&1 || { echo "Pinned resolution failed"; exit 1; }
       - name: Exercise mobile integration without production services
         if: inputs.flutter
         env:
@@ -144,7 +122,16 @@ jobs:
             --mount "type=bind,source=$sdk,target=$sdk" \
             --mount "type=bind,source=$PUB_CACHE,target=$PUB_CACHE" \
             --mount "type=bind,source=$PWD,target=$PWD" --workdir "$PWD" \
-            local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1
+            local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1 || {
+              case "$?" in
+                31) echo "Mobile compilation failed" ;;
+                32) echo "Mobile assertion failed" ;;
+                33) echo "Mobile test timed out" ;;
+                34) echo "Mobile runtime dependency missing" ;;
+                *) echo "Mobile test process failed" ;;
+              esac
+              exit 1
+            }
       - name: Clean private checkout
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/check" "$RUNNER_TEMP/private-pub" >/dev/null 2>&1
+        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/check" "$RUNNER_TEMP/private-pub" "$RUNNER_TEMP/pinned.tar.gz" >/dev/null 2>&1
