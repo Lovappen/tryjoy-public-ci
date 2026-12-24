@@ -1,0 +1,64 @@
+name: Isolated Dart regression
+run-name: Dart regression / ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Approved full private revision
+        type: string
+        required: true
+
+permissions: {}
+jobs:
+  check:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch exact private revision
+        env:
+          SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
+          SHA: ${{ inputs.source_sha }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          HOST: ${{ runner.environment }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == github-hosted && -z "$DEBUG" && -n "$TOKEN" ]]
+          [[ "$SOURCE" =~ ^Lovappen/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          mkdir "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          {
+            git init -q
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch -q --depth=1 --no-tags "https://github.com/$SOURCE.git" "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+          } >/dev/null 2>&1
+      - name: Run offline regression and formatting checks
+        run: |
+          set -euo pipefail
+          image=dart@sha256:cc4d50f840b502dde7068fca505efedad0802817b15b78218b4512396717464a
+          docker pull -q "$image" >/dev/null
+          status=0
+          docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+            --user "$(id -u):$(id -g)" --pids-limit 128 --memory 3g --log-driver none \
+            --env HOME=/tmp --env DART_SUPPRESS_ANALYTICS=true \
+            --mount "type=bind,source=$RUNNER_TEMP/source,target=/work" --workdir /work \
+            --entrypoint /bin/bash "$image" tools/ci/isolated_dart.sh >/dev/null 2>&1 || status=$?
+          case "$status" in
+            0) echo "Regression and formatting passed" ;;
+            42) echo "Regression passed, formatting differs"; exit 1 ;;
+            *) echo "Private check failed"; exit 1 ;;
+          esac
+      - name: Clean private checkout
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/source" >/dev/null 2>&1
