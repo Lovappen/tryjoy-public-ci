@@ -35,7 +35,13 @@ jobs:
         if: inputs.flutter
         run: |
           set -euo pipefail
-          flutter precache --linux >/dev/null 2>&1
+          flutter --no-version-check precache --universal --linux >/dev/null 2>&1 ||
+            { echo "Mobile SDK cache preparation failed"; exit 1; }
+          sdk=$(dirname "$(dirname "$(realpath "$(command -v flutter)")")")
+          [[ -w "$sdk/bin/cache" ]] || { echo "Mobile SDK cache is not writable"; exit 1; }
+          [[ -x "$sdk/bin/cache/artifacts/engine/linux-x64/flutter_tester" ]] ||
+            { echo "Mobile tester binary missing"; exit 1; }
+          mkdir -m 700 "$RUNNER_TEMP/private-flutter-home"
           docker build -q -t local-flutter-test - >/dev/null 2>&1 <<'DOCKERFILE'
           FROM ubuntu:24.04
           RUN apt-get update -qq && apt-get install -y --no-install-recommends git curl unzip xz-utils libglu1-mesa libgtk-3-0 libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -113,7 +119,7 @@ jobs:
               cp pubspec.release.lock pubspec.lock &&
             cp ../tools/online/overrides.yaml pubspec_overrides.yaml
           } >/dev/null 2>&1 || fail "manifest setup failed"
-          flutter pub get --no-example >/dev/null 2>&1 || fail "package resolution failed"
+          flutter --no-version-check pub get --no-example >/dev/null 2>&1 || fail "package resolution failed"
       - name: Exercise mobile integration without production services
         if: inputs.flutter
         env:
@@ -124,22 +130,37 @@ jobs:
           sdk=$(dirname "$(dirname "$(realpath "$(command -v flutter)")")")
           docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
             --user "$(id -u):$(id -g)" --pids-limit 512 --memory 6g --log-driver none \
-            --env HOME=/tmp --env CI=true --env PUB_CACHE --env FLUTTER_SUPPRESS_ANALYTICS=true \
+            --env HOME="$RUNNER_TEMP/private-flutter-home" --env CI=true --env PUB_CACHE \
+            --env FLUTTER_SUPPRESS_ANALYTICS=true --env DART_SUPPRESS_ANALYTICS=true \
+            --env FLUTTER_TESTER="$sdk/bin/cache/artifacts/engine/linux-x64/flutter_tester" \
             --env PATH="$sdk/bin:/usr/bin:/bin" --env GIT_CONFIG_COUNT=1 \
             --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0="$sdk" \
+            --mount "type=bind,source=$RUNNER_TEMP/private-flutter-home,target=$RUNNER_TEMP/private-flutter-home" \
             --mount "type=bind,source=$sdk,target=$sdk" \
             --mount "type=bind,source=$PUB_CACHE,target=$PUB_CACHE" \
             --mount "type=bind,source=$PWD,target=$PWD" --workdir "$PWD" \
             local-flutter-test bash tools/ci/flutter_regression.sh >/dev/null 2>&1 || {
-              case "$?" in
+              status=$?
+              case "$status" in
                 31) echo "Mobile compilation failed" ;;
                 32) echo "Mobile assertion failed" ;;
                 33) echo "Mobile test timed out" ;;
                 34) echo "Mobile runtime dependency missing" ;;
+                35) echo "Mobile test setup failed" ;;
+                36) echo "Mobile tester runtime dependency missing" ;;
+                37) echo "Mobile Flutter SDK startup failed" ;;
+                41|51) echo "Mobile suite $((status / 10 - 3)) compilation failed" ;;
+                42|52) echo "Mobile suite $((status / 10 - 3)) assertion failed" ;;
+                43|53) echo "Mobile suite $((status / 10 - 3)) timed out" ;;
+                44|54) echo "Mobile suite $((status / 10 - 3)) runtime startup failed" ;;
+                45|55) echo "Mobile suite $((status / 10 - 3)) test loading failed" ;;
+                46|56) echo "Mobile suite $((status / 10 - 3)) unclassified failure" ;;
+                125|126|127) echo "Mobile container could not start" ;;
+                137) echo "Mobile container was terminated" ;;
                 *) echo "Mobile test process failed" ;;
               esac
               exit 1
             }
       - name: Clean private checkout
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/check" "$RUNNER_TEMP/private-pub" "$RUNNER_TEMP/pinned.tar.gz" >/dev/null 2>&1
+        run: rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/check" "$RUNNER_TEMP/private-pub" "$RUNNER_TEMP/private-flutter-home" "$RUNNER_TEMP/pinned.tar.gz" >/dev/null 2>&1
