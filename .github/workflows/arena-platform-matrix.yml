@@ -22,6 +22,16 @@ on:
         required: false
         default: false
         type: boolean
+      pocket_sdk_version:
+        description: Pocket Flutter open SDK version (e.g. 0.1.51)
+        required: false
+        default: '0.1.51'
+        type: string
+      pocket_sdk_sha256:
+        description: Expected SHA-256 hex digest of pocket-flutter-open-sdk-<version>.tar.gz
+        required: false
+        default: '2e44589e2126c0d8b9079ddb337c0ba25e93fe8a9bb261f5389490d67763b32b'
+        type: string
 
 permissions: {}
 
@@ -47,11 +57,14 @@ jobs:
         env:
           SHA: ${{ inputs.source_sha }}
           PLATFORMS: ${{ inputs.platforms }}
+          POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
+          POCKET_FLUTTER_SHA256: ${{ inputs.pocket_sdk_sha256 }}
           DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
           umask 077
           [[ -z "$DEBUG" && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$POCKET_SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$POCKET_FLUTTER_SHA256" =~ ^[a-f0-9]{64}$ ]]
           matrix_json="$(python3 - "$PLATFORMS" <<'PY'
           import json, sys
 
@@ -206,11 +219,13 @@ jobs:
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
           ARENA_SAVE_DIAGNOSTIC: ${{ inputs.save_screenshots && inputs.save_diagnostic }}
-          POCKET_FLUTTER_SHA256: '11e6575eddfba4ed5c90049ec86ceb405a099bccf1accd02478db8f772390c90'
+          POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
+          POCKET_FLUTTER_SHA256: ${{ inputs.pocket_sdk_sha256 }}
         run: |
           set -euo pipefail
           umask 077
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          [[ "$POCKET_SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$POCKET_FLUTTER_SHA256" =~ ^[a-f0-9]{64}$ ]]
           stage_root="$RUNNER_TEMP"
           if [[ "${RUNNER_OS:-}" == Windows ]]; then
             stage_root="$(cygpath -u "$stage_root")"
@@ -224,10 +239,10 @@ jobs:
             if [[ -d vendor/pocket ]]; then
               return 0
             fi
-            local archive_name="pocket-flutter-open-sdk-0.1.50"
+            local archive_name="pocket-flutter-open-sdk-${POCKET_SDK_VERSION}"
             local archive="$stage_root/$archive_name.tar.gz"
             curl -fsSL --retry 2 --max-time 180 -o "$archive" \
-              https://github.com/PocketFlutter/pocket-releases/releases/download/flutter-sdk-v0.1.50/pocket-flutter-open-sdk-0.1.50.tar.gz || exit 41
+              "https://github.com/PocketFlutter/pocket-releases/releases/download/flutter-sdk-v${POCKET_SDK_VERSION}/${archive_name}.tar.gz" || exit 41
             node -e '
               const fs = require("node:fs");
               const crypto = require("node:crypto");
