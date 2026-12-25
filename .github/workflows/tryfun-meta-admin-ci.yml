@@ -7,6 +7,11 @@ on:
         description: Exact 40-hex commit SHA in Lovappen/tryfun-meta-admin
         required: true
         type: string
+      tryfun_project_ref:
+        description: Optional ref/SHA in Lovappen/tryfun-project (defaults to main)
+        required: false
+        default: main
+        type: string
       test_pattern:
         description: Maven Surefire -Dtest pattern
         required: false
@@ -106,6 +111,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lovappen/tryfun-project
+          ref: ${{ inputs.tryfun_project_ref }}
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-project
@@ -247,7 +253,8 @@ jobs:
           META="$RUNNER_TEMP/buildx-meta.json"
           REPO_LOWER="${IMAGE_REPO,,}"
           TAG="meta-admin-tavern-${META_SHA:0:12}"
-          docker buildx build \
+          DOCKER_LOG="$RUNNER_TEMP/docker.log"
+          if ! docker buildx build \
             --platform linux/amd64 \
             --provenance=false \
             --sbom=false \
@@ -256,7 +263,11 @@ jobs:
             --tag "${REPO_LOWER}:${TAG}" \
             --output "type=image,push=true,oci-mediatypes=false" \
             --metadata-file "$META" \
-            "$CTX" >/dev/null 2>&1
+            "$CTX" >"$DOCKER_LOG" 2>&1; then
+            echo "FAIL: meta-admin docker buildx failed" >&2
+            grep -E 'ERROR|error|denied|unauthorized|timeout|failed' "$DOCKER_LOG" | tail -n 30 >&2 || true
+            exit 1
+          fi
           DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
           echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
           echo "PASS: meta-admin-image (${REPO_LOWER}@${DIGEST})"
@@ -265,4 +276,4 @@ jobs:
         if: always()
         run: |
           docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
-          rm -rf -- deps target "$RUNNER_TEMP/meta-admin-ctx" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json" >/dev/null 2>&1 || true
+          rm -rf -- deps target "$RUNNER_TEMP/meta-admin-ctx" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/docker.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json" >/dev/null 2>&1 || true
