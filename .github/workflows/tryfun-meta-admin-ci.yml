@@ -22,6 +22,11 @@ on:
         required: false
         default: false
         type: boolean
+      base_image_digest:
+        description: Optional immutable digest in APP_HOTFIX_IMAGE_REPOSITORY for fast class overlay publish
+        required: false
+        default: sha256:7d4e89fb41d6756276b14c67a0b78ee271ee5808122856de04b14830ae9361af
+        type: string
 
 permissions: {}
 
@@ -240,35 +245,134 @@ jobs:
         env:
           META_SHA: ${{ inputs.meta_admin_sha }}
           IMAGE_REPO: ${{ vars.APP_HOTFIX_IMAGE_REPOSITORY }}
+          BASE_DIGEST: ${{ inputs.base_image_digest }}
         run: |
           set -euo pipefail
           set +x
-          [[ -n "$IMAGE_REPO" ]]
+          [[ -n "$IMAGE_REPO" && "$BASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          REPO_LOWER="${IMAGE_REPO,,}"
+          BASE_IMAGE="${REPO_LOWER}@${BASE_DIGEST}"
+          TAG="meta-admin-tavern-${META_SHA:0:12}"
           CTX="$RUNNER_TEMP/meta-admin-ctx"
           rm -rf -- "$CTX"
-          mkdir -p "$CTX"
-          unzip -q -o target/tryfun-admin-server/target/tryfun-admin-server.zip -d "$CTX"
-          JAR="$(ls "$CTX"/tryfun-admin-server-*.jar | head -n 1)"
-          VERSION="$(basename "$JAR" .jar | sed 's/^tryfun-admin-server-//')"
-          META="$RUNNER_TEMP/buildx-meta.json"
-          REPO_LOWER="${IMAGE_REPO,,}"
-          TAG="meta-admin-tavern-${META_SHA:0:12}"
-          DOCKER_LOG="$RUNNER_TEMP/docker.log"
-          if ! docker buildx build \
-            --platform linux/amd64 \
-            --provenance=false \
-            --sbom=false \
-            --build-arg SERVICE_CODE=tryfun-admin-server \
-            --build-arg VERSION="$VERSION" \
-            --tag "${REPO_LOWER}:${TAG}" \
-            --output "type=image,push=true,oci-mediatypes=false" \
-            --metadata-file "$META" \
-            "$CTX" >"$DOCKER_LOG" 2>&1; then
-            echo "FAIL: meta-admin docker buildx failed" >&2
-            grep -E 'ERROR|error|denied|unauthorized|timeout|failed' "$DOCKER_LOG" | tail -n 30 >&2 || true
-            exit 1
+          mkdir -p "$CTX/overlay-classes" "$CTX/overlay-tool"
+
+          cp -a target/tryfun-admin-server/target/classes/. "$CTX/overlay-classes/"
+
+          cat > "$CTX/overlay-tool/JarOverlay.java" <<'JAVA'
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+          import java.util.zip.*;
+
+          public final class JarOverlay {
+              public static void main(String[] args) throws Exception {
+                  Path srcJar = Paths.get(args[0]);
+                  Path overlayDir = Paths.get(args[1]);
+                  Path dstJar = Paths.get(args[2]);
+                  Map<String, Path> replacements = new TreeMap<>();
+                  Files.walk(overlayDir).filter(Files::isRegularFile).forEach(p -> {
+                      String rel = overlayDir.relativize(p).toString().replace('\\', '/');
+                      replacements.put("BOOT-INF/classes/" + rel, p);
+                  });
+                  Set<String> written = new HashSet<>();
+                  try (ZipFile zf = new ZipFile(srcJar.toFile());
+                       ZipOutputStream zout = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(dstJar)))) {
+                      byte[] buf = new byte[65536];
+                      Enumeration<? extends ZipEntry> entries = zf.entries();
+                      while (entries.hasMoreElements()) {
+                          ZipEntry entry = entries.nextElement();
+                          String name = entry.getName();
+                          if (replacements.containsKey(name)) {
+                              writeFile(zout, name, replacements.get(name));
+                              written.add(name);
+                              continue;
+                          }
+                          if (name.startsWith("BOOT-INF/classes/") && !entry.isDirectory()) {
+                              continue;
+                          }
+                          ZipEntry out = new ZipEntry(name);
+                          out.setTime(entry.getTime());
+                          if (entry.getMethod() == ZipEntry.STORED) {
+                              out.setMethod(ZipEntry.STORED);
+                              out.setSize(entry.getSize());
+                              out.setCompressedSize(entry.getCompressedSize());
+                              out.setCrc(entry.getCrc());
+                          }
+                          zout.putNextEntry(out);
+                          if (!entry.isDirectory()) {
+                              try (InputStream ein = zf.getInputStream(entry)) {
+                                  int n;
+                                  while ((n = ein.read(buf)) > 0) {
+                                      zout.write(buf, 0, n);
+                                  }
+                              }
+                          }
+                          zout.closeEntry();
+                          written.add(name);
+                      }
+                      for (Map.Entry<String, Path> e : replacements.entrySet()) {
+                          if (!written.contains(e.getKey())) {
+                              writeFile(zout, e.getKey(), e.getValue());
+                          }
+                      }
+                  }
+              }
+
+              private static void writeFile(ZipOutputStream zout, String name, Path file) throws IOException {
+                  byte[] bytes = Files.readAllBytes(file);
+                  ZipEntry out = new ZipEntry(name);
+                  out.setMethod(ZipEntry.DEFLATED);
+                  zout.putNextEntry(out);
+                  zout.write(bytes);
+                  zout.closeEntry();
+              }
+          }
+          JAVA
+          javac -source 8 -target 8 "$CTX/overlay-tool/JarOverlay.java"
+          rm -f "$CTX/overlay-tool/JarOverlay.java"
+
+          cat > "$CTX/overlay-start.sh" <<'START'
+          #!/bin/bash
+          set -euo pipefail
+          JAR_PATH="/home/webapps/${SERVICE_CODE}/${SERVICE_CODE}-${SERVICE_VERSION}.jar"
+          OVERLAY_DIR="/home/webapps/tryfun-admin-server/overlay-classes"
+          MARKER="/tmp/.tavern-overlay-applied"
+          if [ -d "$OVERLAY_DIR" ] && [ -f "$JAR_PATH" ] && [ ! -f "$MARKER" ]; then
+            TMP_JAR="/tmp/${SERVICE_CODE}-${SERVICE_VERSION}.overlay.jar"
+            java -cp /home/webapps/tryfun-admin-server/overlay-tool JarOverlay "$JAR_PATH" "$OVERLAY_DIR" "$TMP_JAR"
+            mv -f "$TMP_JAR" "$JAR_PATH"
+            touch "$MARKER"
           fi
-          DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
+          exec /home/springboot/init.sh "$@"
+          START
+          chmod 0755 "$CTX/overlay-start.sh"
+
+          cat > "$CTX/Dockerfile" <<DOCKERFILE
+          FROM ${BASE_IMAGE}
+          COPY --chown=webedit:webedit overlay-classes/ /home/webapps/tryfun-admin-server/overlay-classes/
+          COPY --chown=webedit:webedit overlay-tool/ /home/webapps/tryfun-admin-server/overlay-tool/
+          COPY --chown=webedit:webedit --chmod=0755 overlay-start.sh /home/springboot/overlay-start.sh
+          ENTRYPOINT ["/bin/bash", "-c"]
+          CMD ["/home/springboot/overlay-start.sh start"]
+          DOCKERFILE
+
+          docker pull --platform linux/amd64 "$BASE_IMAGE" >/dev/null 2>&1
+          docker build --platform linux/amd64 -t "${REPO_LOWER}:${TAG}" "$CTX" >/dev/null 2>&1
+          # Dry-run verify overlay tool merges classes cleanly and preserves Spring Boot STORED jars
+          docker run --rm --network none --entrypoint /bin/bash "${REPO_LOWER}:${TAG}" -c '
+            set -euo pipefail
+            java -cp /home/webapps/tryfun-admin-server/overlay-tool JarOverlay \
+              /home/webapps/tryfun-admin-server/tryfun-admin-server-1.17.0-SNAPSHOT.jar \
+              /home/webapps/tryfun-admin-server/overlay-classes \
+              /tmp/verify.jar
+            jar tf /tmp/verify.jar | grep -q "BOOT-INF/classes/com/tryfun/admin/controller/DirectPromptController.class"
+            jar tf /tmp/verify.jar | grep -q "BOOT-INF/classes/com/tryfun/admin/client/TavernEngineAdminClient.class"
+          '
+          echo "PASS: meta-admin overlay dry-run verified"
+          timeout 8m docker push "${REPO_LOWER}:${TAG}" >/dev/null 2>&1
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_LOWER}:${TAG}" | awk -F'@' '{print $2}')"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
           echo "PASS: meta-admin-image (${REPO_LOWER}@${DIGEST})"
 

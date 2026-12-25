@@ -105,22 +105,59 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           IMAGE_REPO: ${{ vars.APP_HOTFIX_IMAGE_REPOSITORY }}
+          BASE_IMAGE: ${{ vars.CHATBOT_TEST_BASE_IMAGE }}
         run: |
           set -euo pipefail
           set +x
-          [[ -n "$IMAGE_REPO" ]]
-          META="$RUNNER_TEMP/buildx-meta.json"
+          [[ -n "$IMAGE_REPO" && -n "$BASE_IMAGE" ]]
           REPO_LOWER="${IMAGE_REPO,,}"
           TAG="tavern-engine-${SOURCE_SHA:0:12}"
-          docker buildx build \
-            --platform linux/amd64 \
-            --provenance=false \
-            --sbom=false \
-            --tag "${REPO_LOWER}:${TAG}" \
-            --output "type=image,push=true,oci-mediatypes=false" \
-            --metadata-file "$META" \
-            target/tavern-engine >/dev/null 2>&1
-          DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
+          IMG_CTX="$RUNNER_TEMP/tavern-img"
+          rm -rf -- "$IMG_CTX"
+          mkdir -p "$IMG_CTX/unpacked" "$IMG_CTX/classes"
+          for b in 0 1 2 3 4 5 6 7; do mkdir -p "$IMG_CTX/buckets/$b"; done
+
+          JAR="$(ls target/tavern-engine/target/tavern-engine-*.jar | head -n 1)"
+          unzip -q "$JAR" -d "$IMG_CTX/unpacked"
+          cp -a "$IMG_CTX/unpacked/BOOT-INF/classes/." "$IMG_CTX/classes/"
+          i=0
+          for f in $(ls "$IMG_CTX/unpacked/BOOT-INF/lib/"*.jar | sort); do
+            mv "$f" "$IMG_CTX/buckets/$((i % 8))/"
+            i=$((i + 1))
+          done
+
+          cat > "$IMG_CTX/run.sh" <<'RUNSH'
+          #!/bin/sh
+          set -eu
+          exec java ${JAVA_OPTS:-"-Xms256m -Xmx512m -XX:+UseG1GC"} \
+            -Djava.security.egd=file:/dev/./urandom \
+            -cp "/app/classes:/app/lib/*" \
+            com.tryfun.tavern.TavernEngineApplication "$@"
+          RUNSH
+          chmod 0755 "$IMG_CTX/run.sh"
+
+          cat > "$IMG_CTX/Dockerfile" <<DOCKERFILE
+          FROM ${BASE_IMAGE}
+          WORKDIR /app
+          COPY --chown=webedit:webedit run.sh /app/run.sh
+          COPY --chown=webedit:webedit buckets/0/ /app/lib/
+          COPY --chown=webedit:webedit buckets/1/ /app/lib/
+          COPY --chown=webedit:webedit buckets/2/ /app/lib/
+          COPY --chown=webedit:webedit buckets/3/ /app/lib/
+          COPY --chown=webedit:webedit buckets/4/ /app/lib/
+          COPY --chown=webedit:webedit buckets/5/ /app/lib/
+          COPY --chown=webedit:webedit buckets/6/ /app/lib/
+          COPY --chown=webedit:webedit buckets/7/ /app/lib/
+          COPY --chown=webedit:webedit classes/ /app/classes/
+          EXPOSE 8088
+          ENTRYPOINT ["/app/run.sh"]
+          DOCKERFILE
+
+          docker pull --platform linux/amd64 "$BASE_IMAGE" >/dev/null 2>&1
+          docker build --platform linux/amd64 -t "${REPO_LOWER}:${TAG}" "$IMG_CTX" >/dev/null 2>&1
+          timeout 8m docker push "${REPO_LOWER}:${TAG}" >/dev/null 2>&1
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_LOWER}:${TAG}" | awk -F'@' '{print $2}')"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
           echo "PASS: tavern-engine-image (${REPO_LOWER}@${DIGEST})"
 
@@ -128,4 +165,4 @@ jobs:
         if: always()
         run: |
           docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
-          rm -rf -- target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json" >/dev/null 2>&1 || true
+          rm -rf -- target "$RUNNER_TEMP/tavern-img" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json" >/dev/null 2>&1 || true
