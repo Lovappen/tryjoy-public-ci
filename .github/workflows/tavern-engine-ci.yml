@@ -7,11 +7,16 @@ on:
         description: Exact 40-hex commit SHA in Lovappen/tryfun-tavern-source
         required: true
         type: string
+      publish_image:
+        description: Build and push immutable linux/amd64 OCI image to TCR
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
 concurrency:
-  group: tavern-engine-ci-${{ inputs.source_sha }}
+  group: tavern-engine-ci-${{ inputs.source_sha }}-${{ inputs.publish_image }}
   cancel-in-progress: false
 
 jobs:
@@ -42,6 +47,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "8"
+
+      - uses: docker/setup-buildx-action@v3
+        if: ${{ inputs.publish_image }}
+
+      - name: Login to container registry if publishing
+        if: ${{ inputs.publish_image }}
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          [[ -n "$REGISTRY_HOST" && -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin >/dev/null 2>&1
+          echo "PASS: registry-login"
 
       - uses: actions/checkout@v4
         with:
@@ -79,6 +100,32 @@ jobs:
             exit 1
           fi
 
+      - name: Build and push immutable OCI image
+        if: ${{ inputs.publish_image }}
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          IMAGE_REPO: ${{ vars.APP_HOTFIX_IMAGE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          set +x
+          [[ -n "$IMAGE_REPO" ]]
+          META="$RUNNER_TEMP/buildx-meta.json"
+          REPO_LOWER="${IMAGE_REPO,,}"
+          TAG="tavern-engine-${SOURCE_SHA:0:12}"
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --tag "${REPO_LOWER}:${TAG}" \
+            --output "type=image,push=true,oci-mediatypes=false" \
+            --metadata-file "$META" \
+            target/tavern-engine >/dev/null 2>&1
+          DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
+          echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS: tavern-engine-image (${REPO_LOWER}@${DIGEST})"
+
       - name: Clean workspace
         if: always()
-        run: rm -rf -- target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" >/dev/null 2>&1 || true
+        run: |
+          docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
+          rm -rf -- target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json" >/dev/null 2>&1 || true

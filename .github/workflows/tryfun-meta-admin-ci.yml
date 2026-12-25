@@ -12,11 +12,16 @@ on:
         required: false
         default: TavernEngineAdminClientTest,DirectPromptProxyControllerTest,TavernAdminControllerLoggingTest,RoleSecurityMetadataSourceTest
         type: string
+      publish_image:
+        description: Build and push immutable linux/amd64 OCI image to TCR
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
 concurrency:
-  group: tryfun-meta-admin-ci-${{ inputs.meta_admin_sha }}
+  group: tryfun-meta-admin-ci-${{ inputs.meta_admin_sha }}-${{ inputs.publish_image }}
   cancel-in-progress: false
 
 jobs:
@@ -49,6 +54,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "8"
+
+      - uses: docker/setup-buildx-action@v3
+        if: ${{ inputs.publish_image }}
+
+      - name: Login to container registry if publishing
+        if: ${{ inputs.publish_image }}
+        env:
+          REGISTRY_HOST: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          [[ -n "$REGISTRY_HOST" && -n "$REGISTRY_USER" && -n "$REGISTRY_TOKEN" ]]
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin >/dev/null 2>&1
+          echo "PASS: registry-login"
 
       - uses: actions/checkout@v4
         with:
@@ -198,12 +219,50 @@ jobs:
           run_mvn "tryfun-game" -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
           run_mvn "tryfun-intellia" -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
           run_mvn "tryfun-chatbot" -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
-          run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest="$TEST_PATTERN" -DfailIfNoTests=false test
+          MVN_GOALS="test"
+          if [[ "${{ inputs.publish_image }}" == "true" ]]; then
+            MVN_GOALS="test package"
+          fi
+          run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest="$TEST_PATTERN" -DfailIfNoTests=false $MVN_GOALS
           grep -q "Tests run:" "$WORK_LOG" || { echo "FAIL: no tests were executed" >&2; exit 1; }
 
           grep -E '^(\[INFO\] )?(Tests run:|Results:|Running com\.tryfun)' "$WORK_LOG" | tail -n 40 || true
           echo "PASS: tryfun-meta-admin compile & tests ($TEST_PATTERN)"
 
+      - name: Build and push immutable OCI image
+        if: ${{ inputs.publish_image }}
+        env:
+          META_SHA: ${{ inputs.meta_admin_sha }}
+          IMAGE_REPO: ${{ vars.APP_HOTFIX_IMAGE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          set +x
+          [[ -n "$IMAGE_REPO" ]]
+          CTX="$RUNNER_TEMP/meta-admin-ctx"
+          rm -rf -- "$CTX"
+          mkdir -p "$CTX"
+          unzip -q -o target/tryfun-admin-server/target/tryfun-admin-server.zip -d "$CTX"
+          JAR="$(ls "$CTX"/tryfun-admin-server-*.jar | head -n 1)"
+          VERSION="$(basename "$JAR" .jar | sed 's/^tryfun-admin-server-//')"
+          META="$RUNNER_TEMP/buildx-meta.json"
+          REPO_LOWER="${IMAGE_REPO,,}"
+          TAG="meta-admin-tavern-${META_SHA:0:12}"
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg SERVICE_CODE=tryfun-admin-server \
+            --build-arg VERSION="$VERSION" \
+            --tag "${REPO_LOWER}:${TAG}" \
+            --output "type=image,push=true,oci-mediatypes=false" \
+            --metadata-file "$META" \
+            "$CTX" >/dev/null 2>&1
+          DIGEST="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["containerimage.digest"]; assert d.startswith("sha256:"); print(d)' "$META")"
+          echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS: meta-admin-image (${REPO_LOWER}@${DIGEST})"
+
       - name: Clean workspace
         if: always()
-        run: rm -rf -- deps target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" >/dev/null 2>&1 || true
+        run: |
+          docker logout "${{ vars.TCR_REGISTRY_HOST || 'ccr.ccs.tencentyun.com' }}" >/dev/null 2>&1 || true
+          rm -rf -- deps target "$RUNNER_TEMP/meta-admin-ctx" "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" "$RUNNER_TEMP/buildx-meta.json" >/dev/null 2>&1 || true
