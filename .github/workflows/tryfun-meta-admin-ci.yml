@@ -370,7 +370,20 @@ jobs:
             jar tf /tmp/verify.jar | grep -q "BOOT-INF/classes/com/tryfun/admin/client/TavernEngineAdminClient.class"
           '
           echo "PASS: meta-admin overlay dry-run verified"
-          timeout 8m docker push "${REPO_LOWER}:${TAG}" >/dev/null 2>&1
+          PUSH_OK=false
+          for attempt in 1 2 3; do
+            echo "STATUS: meta-admin docker push attempt ${attempt}/3 (${REPO_LOWER}:${TAG})"
+            if timeout --kill-after=5s 8m docker push "${REPO_LOWER}:${TAG}" >/dev/null 2>&1; then
+              PUSH_OK=true
+              break
+            fi
+            echo "WARN: docker push attempt ${attempt} failed; retrying in 10s..." >&2
+            sleep 10
+          done
+          if [[ "$PUSH_OK" != "true" ]]; then
+            echo "FAIL: meta-admin docker push exhausted retries" >&2
+            exit 1
+          fi
           DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO_LOWER}:${TAG}" | awk -F'@' '{print $2}')"
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "IMAGE_REF=${REPO_LOWER}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
