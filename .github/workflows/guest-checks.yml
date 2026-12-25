@@ -187,7 +187,9 @@ jobs:
               "fps", "frameMsP50", "frameMsP95", "firstFrameMs",
               "drawCalls", "triangles", "renderWidth", "renderHeight",
               "gpuFrameMs", "skinMs", "rasterMs", "uploadMs", "samples",
+              "peakMemoryMb",
           }
+          allowed_stage = {"skinning", "raster", "upload"}
 
           if not expected_hosts or not expected_hosts.issubset(allowed_hosts) or os.path.islink(path) or not os.path.isfile(path):
               sys.exit(1)
@@ -227,6 +229,16 @@ jobs:
           clean = {"host": actual_host}
           for k, v in data.items():
               if k == "host":
+                  continue
+              if k == "stageMs":
+                  if type(v) is not dict:
+                      sys.exit(1)
+                  stage_clean = {}
+                  for sk, sv in v.items():
+                      if sk not in allowed_stage or type(sv) not in (int, float) or not math.isfinite(sv) or sv < 0 or sv > 1000000:
+                          sys.exit(1)
+                      stage_clean[sk] = 0.0 if (type(sv) is float and sv == 0.0) else sv
+                  clean["stageMs"] = stage_clean
                   continue
               if k not in allowed_numeric:
                   sys.exit(1)

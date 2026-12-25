@@ -70,7 +70,7 @@ jobs:
 
           raw = (sys.argv[1] or "web,ios,macos,android,windows,linux").strip().lower()
           catalog = {
-              "web": {"platform": "web", "runner": "ubuntu-24.04"},
+              "web": {"platform": "web", "runner": "macos-15"},
               "ios": {"platform": "ios", "runner": "macos-15"},
               "macos": {"platform": "macos", "runner": "macos-15"},
               "android": {"platform": "android", "runner": "ubuntu-24.04"},
@@ -175,7 +175,7 @@ jobs:
           sudo apt-get update -qq >/dev/null 2>&1
           sudo apt-get install -y -qq \
             clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
-            xvfb xauth x11-utils openbox libgl1-mesa-dri libegl1 \
+            xvfb xauth x11-utils openbox libgl1-mesa-dri libegl1 libgles2 \
             mesa-vulkan-drivers vulkan-tools >/dev/null 2>&1
           if [[ "$TARGET_PLATFORM" == android && -e /dev/kvm ]]; then
             sudo chmod 666 /dev/kvm >/dev/null 2>&1 || true
