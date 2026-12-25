@@ -1,0 +1,723 @@
+name: Arena 2D platform matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Reviewed 40-character private source commit SHA
+        required: true
+        type: string
+      platforms:
+        description: Comma-separated platforms (web,ios,macos,android,windows,linux or all)
+        required: false
+        default: web,ios,macos,android,windows,linux
+        type: string
+      save_screenshots:
+        description: Upload dual-frame PNG screenshots and whitelisted metrics to private draft release
+        required: false
+        default: false
+        type: boolean
+      save_diagnostic:
+        description: Save a sanitized build failure summary in the private draft release
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' &&
+      github.triggering_actor == 'LincolnTryJoy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resolve validated platform matrix
+        id: resolve
+        env:
+          SHA: ${{ inputs.source_sha }}
+          PLATFORMS: ${{ inputs.platforms }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -z "$DEBUG" && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          matrix_json="$(python3 - "$PLATFORMS" <<'PY'
+          import json, sys
+
+          raw = (sys.argv[1] or "web,ios,macos,android,windows,linux").strip().lower()
+          catalog = {
+              "web": {"platform": "web", "runner": "ubuntu-24.04"},
+              "ios": {"platform": "ios", "runner": "macos-15"},
+              "macos": {"platform": "macos", "runner": "macos-15"},
+              "android": {"platform": "android", "runner": "ubuntu-24.04"},
+              "windows": {"platform": "windows", "runner": "windows-2022"},
+              "linux": {"platform": "linux", "runner": "ubuntu-24.04"},
+          }
+          order = ["web", "ios", "macos", "android", "windows", "linux"]
+
+          if raw == "all":
+              tokens = list(order)
+          else:
+              tokens = [t.strip() for t in raw.split(",") if t.strip()]
+
+          if not tokens:
+              sys.exit(1)
+
+          selected = {}
+          for token in tokens:
+              runner_override = None
+              name = token
+              if "@" in token:
+                  name, runner_override = token.split("@", 1)
+              if name not in catalog:
+                  sys.exit(1)
+              entry = dict(catalog[name])
+              if runner_override is not None:
+                  if name != "android" or runner_override not in ("ubuntu-24.04", "macos-15"):
+                      sys.exit(1)
+                  entry["runner"] = runner_override
+              selected[name] = entry
+
+          include = [selected[p] for p in order if p in selected]
+          if not include:
+              sys.exit(1)
+
+          sys.stdout.write(json.dumps({"include": include}, separators=(",", ":")))
+          PY
+          )"
+          [[ -n "$matrix_json" ]]
+          printf 'matrix=%s\n' "$matrix_json" >> "$GITHUB_OUTPUT"
+
+  arena2d:
+    needs: prepare
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' &&
+      github.triggering_actor == 'LincolnTryJoy'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Set up Node.js 24
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Fetch pinned source
+        id: fetch_source
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SHA: ${{ inputs.source_sha }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -z "$DEBUG" && "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$TOKEN" ]]
+          stage_root="$RUNNER_TEMP"
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            stage_root="$(cygpath -u "$stage_root")"
+          fi
+          src_dir="$stage_root/arena2d-source"
+          rm -rf -- "$src_dir"
+          mkdir -p "$src_dir"
+          cd "$src_dir"
+          (
+            git init -q
+            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')"
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+          ) >/dev/null 2>&1
+
+      - name: Prepare Linux graphics and virtualization dependencies
+        if: runner.os == 'Linux' && matrix.platform != 'web'
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            xvfb xauth x11-utils openbox libgl1-mesa-dri libegl1 \
+            mesa-vulkan-drivers vulkan-tools >/dev/null 2>&1
+          if [[ "$TARGET_PLATFORM" == android && -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm >/dev/null 2>&1 || true
+          fi
+
+      - name: Set up JDK 17 for Android
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Flutter toolchain
+        if: matrix.platform != 'web' && !cancelled() && steps.fetch_source.outcome == 'success'
+        uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: false
+
+      - name: Build native Guest packages
+        id: build_native
+        if: matrix.platform != 'web' && !cancelled() && steps.fetch_source.outcome == 'success'
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          stage_root="$RUNNER_TEMP"
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            stage_root="$(cygpath -u "$stage_root")"
+          fi
+          cd "$stage_root/arena2d-source"
+          npm run build:native >/dev/null 2>&1
+
+      - name: Run platform Arena 2D capture
+        id: run_platform
+        if: >-
+          !cancelled() &&
+          steps.fetch_source.outcome == 'success' &&
+          (matrix.platform == 'web' || steps.build_native.outcome == 'success')
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          ARENA_SAVE_DIAGNOSTIC: ${{ inputs.save_screenshots && inputs.save_diagnostic }}
+          POCKET_FLUTTER_SHA256: '11e6575eddfba4ed5c90049ec86ceb405a099bccf1accd02478db8f772390c90'
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          stage_root="$RUNNER_TEMP"
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            stage_root="$(cygpath -u "$stage_root")"
+          fi
+          export ARENA2D_SCREENSHOT_DIR="$stage_root/arena2d-comparison"
+          export ARENA_SCREENSHOT_DIR="$stage_root/arena2d-comparison"
+          export ARENA2D_PLATFORM="$TARGET_PLATFORM"
+          export ARENA_PLATFORM="$TARGET_PLATFORM"
+          mkdir -p "$ARENA2D_SCREENSHOT_DIR"
+          cd "$stage_root/arena2d-source"
+
+          ensure_pocket_vendor() {
+            if [[ -d vendor/pocket ]]; then
+              return 0
+            fi
+            local archive_name="pocket-flutter-open-sdk-0.1.50"
+            local archive="$stage_root/$archive_name.tar.gz"
+            curl -fsSL --retry 2 --max-time 180 -o "$archive" \
+              https://github.com/PocketFlutter/pocket-releases/releases/download/flutter-sdk-v0.1.50/pocket-flutter-open-sdk-0.1.50.tar.gz || exit 41
+            node -e '
+              const fs = require("node:fs");
+              const crypto = require("node:crypto");
+              const digest = crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");
+              if (digest !== process.env.POCKET_FLUTTER_SHA256) process.exit(1);
+            ' "$archive" || exit 42
+            mkdir -p vendor
+            local tar_args=(-xzf "$archive" -C vendor)
+            if [[ "${RUNNER_OS:-}" == Windows ]]; then
+              tar_args+=("--exclude=$archive_name/sdk/packages/pocket_archive/macos")
+              tar_args+=("--exclude=$archive_name/sdk/packages/pocket_archive/native")
+            fi
+            tar "${tar_args[@]}" || exit 43
+            rm -rf vendor/pocket
+            mv "vendor/$archive_name" vendor/pocket || exit 43
+            rm -f "$archive"
+          }
+
+          run_arena2d_web_fallback() {
+            if [[ -f games/arena2d/scripts/check-quickjs-redlines.mjs ]]; then
+              node games/arena2d/scripts/check-quickjs-redlines.mjs --root games/arena2d --require-files --quiet || return 51
+            fi
+            if [[ -f games/arena2d/scripts/ci-gates.test.mjs ]]; then
+              node --test games/arena2d/scripts/ci-gates.test.mjs games/arena2d/*.test.ts || return 52
+            fi
+            [[ -f games/arena2d/web/package.json ]] || return 53
+            if [[ -f games/arena2d/web/package-lock.json ]]; then
+              npm --prefix games/arena2d/web ci --no-audit --no-fund || return 54
+            else
+              npm --prefix games/arena2d/web install --no-audit --no-fund || return 54
+            fi
+            npm --prefix games/arena2d/web run build || return 55
+            [[ -f games/arena2d/web/dist/index.html ]] || return 56
+
+            local pw_dir="$stage_root/arena2d-pw"
+            mkdir -p "$pw_dir"
+            if [[ ! -d "$pw_dir/node_modules/playwright" ]]; then
+              npm --prefix "$pw_dir" init -y || return 57
+              npm --prefix "$pw_dir" install --no-audit --no-fund playwright || return 57
+              npm --prefix "$pw_dir" exec -- playwright install chromium || return 58
+            fi
+
+            NODE_PATH="$pw_dir/node_modules" node - "$PWD/games/arena2d/web/dist" "$ARENA2D_SCREENSHOT_DIR" <<'NODE' || return 59
+            const http = require("node:http");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { chromium } = require("playwright");
+
+            const [distDir, outDir] = process.argv.slice(2);
+            const MIME = {
+              ".html": "text/html; charset=utf-8",
+              ".js": "application/javascript; charset=utf-8",
+              ".mjs": "application/javascript; charset=utf-8",
+              ".css": "text/css; charset=utf-8",
+              ".json": "application/json; charset=utf-8",
+              ".png": "image/png",
+              ".svg": "image/svg+xml",
+              ".wasm": "application/wasm",
+            };
+
+            function startStaticServer(root) {
+              return new Promise((resolveServer, rejectServer) => {
+                const resolvedRoot = path.resolve(root);
+                const server = http.createServer((req, res) => {
+                  const reqPath = (req.url || "/").split("?")[0];
+                  const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
+                  const filePath = path.resolve(resolvedRoot, rel);
+                  if (!filePath.startsWith(resolvedRoot + path.sep) && filePath !== resolvedRoot) {
+                    res.writeHead(403);
+                    res.end();
+                    return;
+                  }
+                  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+                    res.writeHead(404);
+                    res.end();
+                    return;
+                  }
+                  const ext = path.extname(filePath).toLowerCase();
+                  res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+                  fs.createReadStream(filePath).pipe(res);
+                });
+                server.on("error", rejectServer);
+                server.listen(0, "127.0.0.1", () => {
+                  const addr = server.address();
+                  resolveServer({ server, port: addr.port });
+                });
+              });
+            }
+
+            (async () => {
+              const { server, port } = await startStaticServer(distDir);
+              let browser;
+              try {
+                browser = await chromium.launch({
+                  headless: true,
+                  args: [
+                    "--use-gl=angle",
+                    "--use-angle=swiftshader",
+                    "--enable-webgl",
+                    "--ignore-gpu-blocklist",
+                    "--no-sandbox",
+                  ],
+                });
+                const context = await browser.newContext({
+                  viewport: { width: 1280, height: 900 },
+                  deviceScaleFactor: 1,
+                });
+                const page = await context.newPage();
+
+                const targetUrl = ["http:", "", "127.0.0.1:" + port, ""].join("/");
+                const navStart = Date.now();
+                await page.goto(targetUrl, { waitUntil: "networkidle" });
+                await page.waitForFunction(() => Boolean(window.arena2dProbe), { timeout: 20000 });
+                const firstFrameMs = Number((Date.now() - navStart).toFixed(2));
+
+                await page.evaluate(() => {
+                  for (const id of ["chk-debug-polygons", "chk-debug-bones", "chk-debug-viewport", "chk-debug-hotzone"]) {
+                    const el = document.getElementById(id);
+                    if (el && el.checked) {
+                      el.checked = false;
+                      el.dispatchEvent(new Event("change", { bubbles: true }));
+                    }
+                  }
+                  window.arena2dProbe.setViewport(390, 780, 1);
+                  const shell = document.getElementById("stage-shell");
+                  if (shell) {
+                    shell.style.width = "390px";
+                    shell.style.height = "780px";
+                    shell.style.border = "0";
+                    shell.style.borderRadius = "0";
+                    shell.style.boxShadow = "none";
+                  }
+                  window.arena2dProbe.step(16.6667);
+                  window.arena2dProbe.step(16.6667);
+                });
+                await page.waitForTimeout(180);
+
+                const stageEl = page.locator("#stage-shell");
+                await stageEl.screenshot({ path: path.join(outDir, "web-1.png") });
+
+                await page.evaluate(() => {
+                  window.arena2dProbe.doubleTapBone("head");
+                  const vfxBtn = document.getElementById("btn-vfx-burst");
+                  if (vfxBtn) vfxBtn.click();
+                  for (let i = 0; i < 4; i++) {
+                    window.arena2dProbe.step(16.6667);
+                  }
+                });
+                await page.waitForTimeout(180);
+                await stageEl.screenshot({ path: path.join(outDir, "web-2.png") });
+
+                const perf = await page.evaluate(() => {
+                  return new Promise((resolvePerf) => {
+                    const deltas = [];
+                    let prev = performance.now();
+                    const tick = (now) => {
+                      deltas.push(Math.max(0.1, now - prev));
+                      prev = now;
+                      if (deltas.length >= 30) {
+                        const sorted = [...deltas].sort((a, b) => a - b);
+                        const p50 = sorted[Math.floor(sorted.length * 0.5)];
+                        const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+                        const avg = deltas.reduce((s, v) => s + v, 0) / deltas.length;
+                        const telText = document.getElementById("telemetry-output")?.textContent || "";
+                        const dcMatch = /drawCalls=(\d+)/.exec(telText);
+                        const triMatch = /tris=(\d+)/.exec(telText);
+                        resolvePerf({
+                          fps: Number((1000 / Math.max(0.1, avg)).toFixed(2)),
+                          frameMsP50: Number(p50.toFixed(2)),
+                          frameMsP95: Number(Math.max(p50, p95).toFixed(2)),
+                          samples: deltas.length,
+                          drawCalls: dcMatch ? Number(dcMatch[1]) : 0,
+                          triangles: triMatch ? Number(triMatch[1]) : 0,
+                        });
+                        return;
+                      }
+                      requestAnimationFrame(tick);
+                    };
+                    requestAnimationFrame(tick);
+                  });
+                });
+
+                const metrics = {
+                  host: "web-chromium-spine2d",
+                  fps: perf.fps,
+                  frameMsP50: perf.frameMsP50,
+                  frameMsP95: perf.frameMsP95,
+                  firstFrameMs,
+                  drawCalls: perf.drawCalls,
+                  triangles: perf.triangles,
+                  renderWidth: 390,
+                  renderHeight: 780,
+                  samples: perf.samples,
+                };
+                fs.writeFileSync(path.join(outDir, "web-metrics.json"), JSON.stringify(metrics) + "\n", "utf8");
+              } finally {
+                if (browser) await browser.close();
+                server.close();
+              }
+            })().catch(() => process.exit(1));
+          NODE
+          }
+
+          npm_script="$(node -e '
+            const fs = require("node:fs");
+            const p = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const scripts = pkg.scripts || {};
+            const candidates = [`check:arena2d:${p}`, `arena2d:${p}`];
+            const hit = candidates.find(k => typeof scripts[k] === "string" && scripts[k].length > 0);
+            if (hit) process.stdout.write(hit);
+          ' "$TARGET_PLATFORM")"
+
+          status=0
+          if [[ -n "$npm_script" ]]; then
+            npm run "$npm_script" >/dev/null 2>&1 || status=$?
+          elif [[ -f "scripts/prepare-arena2d-$TARGET_PLATFORM.sh" ]]; then
+            bash "scripts/prepare-arena2d-$TARGET_PLATFORM.sh" >/dev/null 2>&1 || status=$?
+          elif [[ -f "scripts/ci-arena2d-$TARGET_PLATFORM.sh" ]]; then
+            if [[ "$TARGET_PLATFORM" != web ]]; then
+              ensure_pocket_vendor >/dev/null 2>&1 || status=$?
+            fi
+            if (( status == 0 )); then
+              bash "scripts/ci-arena2d-$TARGET_PLATFORM.sh" >/dev/null 2>&1 || status=$?
+            fi
+          elif [[ "$TARGET_PLATFORM" == web ]]; then
+            run_arena2d_web_fallback >/dev/null 2>&1 || status=$?
+          else
+            status=44
+          fi
+
+          if (( status != 0 )); then
+            echo "::error::Arena 2D platform check ($TARGET_PLATFORM) failed with code $status."
+            exit "$status"
+          fi
+
+      - name: Store approved screenshots and metrics in private draft
+        if: >-
+          inputs.save_screenshots &&
+          (success() || failure()) &&
+          !cancelled() &&
+          steps.fetch_source.outcome == 'success'
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          PLATFORM_OUTCOME: ${{ steps.run_platform.outcome }}
+          SAVE_DIAGNOSTIC: ${{ inputs.save_diagnostic && steps.run_platform.outcome == 'failure' }}
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          DRAFT_TAG: arena2d-visual-review-20261225
+          SHA: ${{ inputs.source_sha }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$GH_TOKEN" ]]
+          [[ "$TARGET_PLATFORM" =~ ^(web|ios|macos|android|windows|linux)$ ]]
+          stage_root="$RUNNER_TEMP"
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            stage_root="$(cygpath -u "$stage_root")"
+          fi
+          shot_dir="$stage_root/arena2d-comparison"
+          [[ -d "$shot_dir" ]] || exit 0
+          (
+            cd "$shot_dir"
+            [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]] || exit 80
+
+            release_tag=""
+            if release_json="$(gh api "repos/$REPO/releases?per_page=30" 2>/dev/null)"; then
+              release_tag="$(printf '%s' "$release_json" | node -e '
+                const fs = require("node:fs");
+                const tag = process.argv[1];
+                const list = JSON.parse(fs.readFileSync(0, "utf8"));
+                const hit = Array.isArray(list)
+                  ? list.find(r => r && r.draft === true && r.tag_name === tag && typeof r.tag_name === "string")
+                  : null;
+                if (hit) process.stdout.write(hit.tag_name);
+              ' "$DRAFT_TAG")"
+            fi
+            [[ -n "$release_tag" ]] || exit 81
+
+            upload_asset() {
+              local asset_name="$1" file_path="$2" err_code="$3"
+              local staged="$shot_dir/$asset_name"
+              cp -- "$file_path" "$staged" || exit "$err_code"
+              gh release upload "$release_tag" "$staged" --repo "$REPO" --clobber >/dev/null 2>&1 || exit "$err_code"
+              rm -f -- "$staged"
+            }
+
+            if [[ "$SAVE_DIAGNOSTIC" == true ]]; then
+              diag_src=""
+              for candidate in "${TARGET_PLATFORM}-build-summary.txt" "build-summary.txt"; do
+                if [[ -f "$candidate" && ! -L "$candidate" ]]; then
+                  diag_src="$candidate"
+                  break
+                fi
+              done
+              if [[ -n "$diag_src" ]]; then
+                clean_diag="$shot_dir/.sanitized-diag.txt"
+                node - "$diag_src" "$clean_diag" <<'NODE' || exit 86
+                const fs = require("node:fs");
+                const [src, dst] = process.argv.slice(2);
+                const st = fs.lstatSync(src);
+                if (!st.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > 768) process.exit(1);
+                const raw = fs.readFileSync(src, "utf8");
+                const lines = raw.replace(/\r\n/g, "\n").split("\n");
+                if (lines.length !== 2 || lines[1] !== "") process.exit(1);
+                const summary = lines[0];
+                const stage = "Swift Compiler|Clang Compiler|Dart Compiler|Xcode Compiler|SwiftPM|Xcodebuild|Flutter|Gradle|CMake|MSVC|Kotlinc|Android Emulator|Desktop Runner|Playwright";
+                const category = "Missing module|Module build failed|Missing file|Deployment target too low|Missing architecture|Type mismatch|Unresolved symbol|Missing member|Syntax error|Unsupported Swift tools version|Unsafe build flags|Dependency resolution failed|Package fetch failed|CocoaPods failed|Missing build destination|Code signing failed|Duplicate build output|Linker failed|Build script failed|Missing asset|Permission denied|Timeout|Compilation failed|Native build failed|Flutter build failed|GPU device unavailable|Emulator boot failed|Headless display failed";
+                const mod = "UIKit|Foundation|SwiftUI|CoreBluetooth|Metal|MetalKit|AVFoundation|Flutter|Flutter Plugin Registrant|Path Provider Foundation|Shared Preferences Foundation|URL Launcher iOS|WebView Flutter WKWebView|Package Info Plus|Device Info Plus|File Selector iOS|Vulkan|Direct3D|OpenGL|EGL";
+                const re = new RegExp(`^(${stage})\\. ((${category})\\.|(Missing module|Module build failed)\\. (${mod})\\.)$`);
+                if (!re.test(summary)) process.exit(1);
+                fs.writeFileSync(dst, summary + "\n", "utf8");
+          NODE
+                diag_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${TARGET_PLATFORM}-build-summary.txt"
+                upload_asset "$diag_name" "$clean_diag" 87
+                rm -f "$clean_diag"
+              fi
+            fi
+
+            if [[ "$PLATFORM_OUTCOME" == success ]]; then
+              count=0
+              for idx in 1 2; do
+                image="${TARGET_PLATFORM}-${idx}.png"
+                [[ -f "$image" && ! -L "$image" ]] || continue
+                node - "$image" <<'NODE' || exit 82
+                const fs = require("node:fs");
+                const p = process.argv[2];
+                const st = fs.lstatSync(p);
+                if (!st.isFile() || st.isSymbolicLink() || st.size < 64 || st.size >= 8388608) process.exit(1);
+                const buf = fs.readFileSync(p);
+                const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+                if (!buf.subarray(0, 8).equals(sig)) process.exit(1);
+                if (buf.toString("ascii", 12, 16) !== "IHDR") process.exit(1);
+                const width = buf.readUInt32BE(16);
+                const height = buf.readUInt32BE(20);
+                if (width < 1 || width > 8192 || height < 1 || height > 8192) process.exit(1);
+                const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+                if (!buf.subarray(buf.length - 12).equals(iend)) process.exit(1);
+          NODE
+                asset_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${image}"
+                upload_asset "$asset_name" "$image" 84
+                count=$((count + 1))
+              done
+              [[ "$count" -eq 2 ]] || exit 85
+
+              metrics_src=""
+              for candidate in "${TARGET_PLATFORM}-metrics.json" "native-metrics.json" "metrics.json"; do
+                if [[ -e "$candidate" || -L "$candidate" ]]; then
+                  [[ -f "$candidate" && ! -L "$candidate" ]] || exit 88
+                  metrics_src="$candidate"
+                  break
+                fi
+              done
+
+              if [[ -n "$metrics_src" ]]; then
+                clean_metrics="$shot_dir/.sanitized-metrics.json"
+                node - "$metrics_src" "$TARGET_PLATFORM" "$clean_metrics" <<'NODE' || exit 88
+                const fs = require("node:fs");
+                const [src, platform, dst] = process.argv.slice(2);
+                const st = fs.lstatSync(src);
+                if (!st.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > 4096) process.exit(1);
+                const raw = fs.readFileSync(src, "utf8");
+
+                let i = 0;
+                const n = raw.length;
+                const skipWs = () => { while (i < n && /[\x20\x09\x0a\x0d]/.test(raw[i])) i++; };
+                const readString = () => {
+                  if (raw[i] !== '"') throw new Error("str");
+                  const start = i++;
+                  while (i < n) {
+                    const ch = raw[i++];
+                    if (ch === "\\") { i++; continue; }
+                    if (ch === '"') return JSON.parse(raw.slice(start, i));
+                  }
+                  throw new Error("eof");
+                };
+                const scanValue = () => {
+                  skipWs();
+                  if (i >= n) throw new Error("eof");
+                  const ch = raw[i];
+                  if (ch === "{") {
+                    i++;
+                    skipWs();
+                    const seen = new Set();
+                    if (raw[i] === "}") { i++; return; }
+                    while (true) {
+                      skipWs();
+                      const key = readString();
+                      if (seen.has(key)) throw new Error("dup:" + key);
+                      seen.add(key);
+                      skipWs();
+                      if (raw[i++] !== ":") throw new Error("colon");
+                      scanValue();
+                      skipWs();
+                      const sep = raw[i++];
+                      if (sep === "}") break;
+                      if (sep !== ",") throw new Error("comma");
+                    }
+                    return;
+                  }
+                  if (ch === "[") {
+                    i++;
+                    skipWs();
+                    if (raw[i] === "]") { i++; return; }
+                    while (true) {
+                      scanValue();
+                      skipWs();
+                      const sep = raw[i++];
+                      if (sep === "]") break;
+                      if (sep !== ",") throw new Error("arr");
+                    }
+                    return;
+                  }
+                  if (ch === '"') { readString(); return; }
+                  const m = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(raw.slice(i));
+                  if (!m) throw new Error("tok");
+                  i += m[0].length;
+                };
+                scanValue();
+                skipWs();
+                if (i !== n) throw new Error("trail");
+
+                const data = JSON.parse(raw);
+                if (!data || typeof data !== "object" || Array.isArray(data)) process.exit(1);
+
+                const allowedHostsByPlatform = {
+                  web: new Set(["web-chromium-spine2d", "web-chromium-swiftshader", "web-chromium-webgl2", "web-webgl2"]),
+                  ios: new Set(["ios-simulator-spine2d", "ios-simulator-metal", "ios-simulator-threert"]),
+                  macos: new Set(["macos-spine2d", "macos-metal", "macos-threert"]),
+                  android: new Set(["android-emulator-spine2d", "android-emulator-vulkan", "android-emulator-gles", "android-emulator-opengl", "android-emulator-threert"]),
+                  windows: new Set(["windows-spine2d", "windows-dx12", "windows-d3d11", "windows-opengl", "windows-gl", "windows-threert"]),
+                  linux: new Set(["linux-spine2d", "linux-vulkan", "linux-gl", "linux-egl", "linux-opengl", "linux-threert"]),
+                  ohos: new Set(["ohos-spine2d", "ohos-gpu", "ohos-vulkan", "ohos-gles", "ohos-threert"]),
+                };
+                const allowedHosts = allowedHostsByPlatform[platform];
+                if (!allowedHosts || typeof data.host !== "string" || !allowedHosts.has(data.host)) {
+                  process.exit(1);
+                }
+
+                const allowedNumeric = new Set([
+                  "fps", "frameMsP50", "frameMsP95", "firstFrameMs",
+                  "drawCalls", "triangles", "samples", "gpuFrameMs",
+                  "renderWidth", "renderHeight",
+                  "skinMs", "rasterMs", "uploadMs", "peakMemoryMb",
+                ]);
+                const allowedStage = new Set(["skinning", "raster", "upload"]);
+
+                const entries = [["host", data.host]];
+                for (const key of Object.keys(data).sort()) {
+                  if (key === "host") continue;
+                  const val = data[key];
+                  if (key === "stageMs") {
+                    if (!val || typeof val !== "object" || Array.isArray(val)) process.exit(1);
+                    const stageObj = {};
+                    for (const sk of Object.keys(val).sort()) {
+                      const sv = val[sk];
+                      if (!allowedStage.has(sk) || typeof sv !== "number" || !Number.isFinite(sv) || sv < 0 || sv > 1000000) {
+                        process.exit(1);
+                      }
+                      stageObj[sk] = Object.is(sv, -0) ? 0 : sv;
+                    }
+                    entries.push(["stageMs", stageObj]);
+                    continue;
+                  }
+                  if (!allowedNumeric.has(key) || typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1000000) {
+                    process.exit(1);
+                  }
+                  entries.push([key, Object.is(val, -0) ? 0 : val]);
+                }
+
+                const clean = Object.fromEntries(entries);
+                if (typeof clean.frameMsP50 === "number" && typeof clean.frameMsP95 === "number" && clean.frameMsP95 < clean.frameMsP50) {
+                  process.exit(1);
+                }
+                fs.writeFileSync(dst, JSON.stringify(clean) + "\n", "utf8");
+          NODE
+                metrics_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${TARGET_PLATFORM}-metrics.json"
+                upload_asset "$metrics_name" "$clean_metrics" 89
+                rm -f "$clean_metrics"
+              fi
+            fi
+          ) >/dev/null 2>&1
+
+      - name: Clean workspace
+        if: always()
+        run: |
+          stage_root="$RUNNER_TEMP"
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            stage_root="$(cygpath -u "$stage_root")"
+          fi
+          rm -rf -- source "$stage_root/arena2d-source" "$stage_root/arena2d-comparison" "$stage_root/arena2d-pw" "$stage_root/input" "$stage_root/input.zip" "$stage_root"/arena2d-* "$stage_root"/pocket-* >/dev/null 2>&1 || true
