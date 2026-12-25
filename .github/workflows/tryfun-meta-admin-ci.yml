@@ -197,8 +197,8 @@ jobs:
           run_mvn "tryfun-game" -Dmaven.test.skip=true -f deps/tryfun-game/pom.xml clean install -pl tryfun-game-common,tryfun-game-pojo,tryfun-game-core -am
           run_mvn "tryfun-intellia" -Dmaven.test.skip=true -f deps/tryfun-intellia/pom.xml clean install -pl tryfun-intellia-common,tryfun-intellia-pojo -am
           run_mvn "tryfun-chatbot" -Dmaven.test.skip=true -f deps/tryfun-chatbot/pom.xml clean install -pl tryfun-chatbot-common,tryfun-chatbot-pojo -am
-          run_mvn "tryfun-meta-admin-deps" -nsu -Dmaven.test.skip=true -f target/pom.xml -pl tryfun-admin-common,tryfun-admin-pojo -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 clean install
-          run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest="$TEST_PATTERN" -DfailIfNoTests=true test
+          run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest="$TEST_PATTERN" -DfailIfNoTests=false test
+          grep -q "Tests run:" "$WORK_LOG" || { echo "FAIL: no tests were executed" >&2; exit 1; }
 
           grep -E '^(Tests run:|Results:|Running com\.tryfun)' "$WORK_LOG" | tail -n 30 || true
           echo "PASS: tryfun-meta-admin compile & tests ($TEST_PATTERN)"
