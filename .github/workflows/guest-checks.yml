@@ -166,7 +166,10 @@ jobs:
               count=$((count+1))
             done
             [[ "$count" -gt 0 ]] || exit 85
-            for entry in web-metrics.json:web-chromium-swiftshader ios-metrics.json:ios-simulator-threert; do
+            if [[ ! -e ios-metrics.json && ! -L ios-metrics.json && -f native-metrics.json && ! -L native-metrics.json ]]; then
+              cp native-metrics.json ios-metrics.json || exit 88
+            fi
+            for entry in web-metrics.json:web-chromium-swiftshader ios-metrics.json:ios-simulator-threert,ios-simulator-metal; do
               metrics="${entry%%:*}"
               expected_host="${entry#*:}"
               if [[ ! -e "$metrics" && ! -L "$metrics" ]]; then
@@ -178,14 +181,15 @@ jobs:
           import json, math, os, sys
 
           path, expected_host = sys.argv[1], sys.argv[2]
-          allowed_hosts = {"web-chromium-swiftshader", "ios-simulator-threert"}
+          allowed_hosts = {"web-chromium-swiftshader", "ios-simulator-threert", "ios-simulator-metal"}
+          expected_hosts = set(expected_host.split(","))
           allowed_numeric = {
               "fps", "frameMsP50", "frameMsP95", "firstFrameMs",
               "drawCalls", "triangles", "renderWidth", "renderHeight",
-              "skinMs", "rasterMs", "uploadMs", "samples",
+              "gpuFrameMs", "skinMs", "rasterMs", "uploadMs", "samples",
           }
 
-          if expected_host not in allowed_hosts or os.path.islink(path) or not os.path.isfile(path):
+          if not expected_hosts or not expected_hosts.issubset(allowed_hosts) or os.path.islink(path) or not os.path.isfile(path):
               sys.exit(1)
 
           with open(path, "rb") as f:
@@ -216,10 +220,11 @@ jobs:
           if type(data) is not dict:
               sys.exit(1)
 
-          if "host" not in data or type(data["host"]) is not str or data["host"] != expected_host:
+          if "host" not in data or type(data["host"]) is not str or data["host"] not in expected_hosts:
               sys.exit(1)
 
-          clean = {"host": expected_host}
+          actual_host = data["host"]
+          clean = {"host": actual_host}
           for k, v in data.items():
               if k == "host":
                   continue
