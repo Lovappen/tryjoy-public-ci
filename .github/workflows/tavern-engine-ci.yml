@@ -1,0 +1,84 @@
+name: Tavern Engine CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact 40-hex commit SHA in Lovappen/tryfun-tavern-source
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: tavern-engine-ci-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tavern-engine:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Guard runner state and inputs
+        env:
+          RUN_DEBUG: ${{ runner.debug }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "$RUN_DEBUG" || -n "${ACTIONS_STEP_DEBUG:-}" || -n "${ACTIONS_RUNNER_DEBUG:-}" ]]; then
+            echo 'Debug execution is rejected.' >&2
+            exit 1
+          fi
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          echo 'PASS: execution-guard'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Lovappen/tryfun-tavern-source
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: target
+
+      - name: Test and package tavern-engine
+        run: |
+          set -euo pipefail
+          set +x
+          SETTINGS_XML="$RUNNER_TEMP/ci-settings.xml"
+          cat >"$SETTINGS_XML" <<'SETTINGS'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>gcs-central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          SETTINGS
+
+          WORK_LOG="$RUNNER_TEMP/mvn.log"
+          if mvn -B -ntp -s "$SETTINGS_XML" -Dmaven.wagon.http.retryHandler.count=3 -f target/tavern-engine/pom.xml test package >"$WORK_LOG" 2>&1; then
+            grep -q "Tests run:" "$WORK_LOG" || { echo "FAIL: no tests were executed" >&2; exit 1; }
+            grep -E '^(\[INFO\] )?(Running com\.tryfun|Tests run:|Results:|BUILD SUCCESS)' "$WORK_LOG" | tail -n 60 || true
+            echo "PASS: tavern-engine test & package"
+          else
+            echo "FAIL: tavern-engine test & package" >&2
+            grep -E '^(\[INFO\] )?(Running com\.tryfun|Tests run:|Results:|BUILD FAILURE)|^\[ERROR\]|AssertionFailedError|Exception|Error:' "$WORK_LOG" | tail -n 120 >&2 || true
+            exit 1
+          fi
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- target "$RUNNER_TEMP/mvn.log" "$RUNNER_TEMP/ci-settings.xml" >/dev/null 2>&1 || true
