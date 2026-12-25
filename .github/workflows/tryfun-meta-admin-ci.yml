@@ -160,7 +160,7 @@ jobs:
               echo "PASS: $label"
             else
               echo "FAIL: $label" >&2
-              grep -E '^(Tests run:|Results:|\[ERROR\])' "$WORK_LOG" | tail -n 50 >&2 || true
+              grep -E '^(\[INFO\] )?(Tests run:|Results:)|^\[ERROR\]' "$WORK_LOG" | tail -n 50 >&2 || true
               exit 1
             fi
           }
@@ -181,6 +181,7 @@ jobs:
               "deps/tryfun-game/pom.xml",
               "deps/tryfun-chatbot/pom.xml",
               "deps/tryfun-intellia/pom.xml",
+              "target/pom.xml",
           ]:
               f = pathlib.Path(p)
               s = f.read_text()
@@ -200,7 +201,7 @@ jobs:
           run_mvn "tryfun-meta-admin-deps" -nsu -Dmaven.test.skip=true -f target/pom.xml -pl tryfun-admin-common,tryfun-admin-pojo -am -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 clean install
           run_mvn "tryfun-meta-admin-test" -nsu -f target/pom.xml -pl tryfun-admin-server -Dtf-meta.version=1.18.1-SNAPSHOT -Dtf-vas.version=1.18.1-SNAPSHOT -Dtf-wallet.version=1.18.1-SNAPSHOT -Dtf-numerical.version=1.18.1-SNAPSHOT -Dtf-content.version=1.1.2 -Dtest="$TEST_PATTERN" -DfailIfNoTests=true test
 
-          grep -E '^(Tests run:|Results:|Running com\.tryfun)' "$WORK_LOG" | tail -n 30 || true
+          grep -E '^(\[INFO\] )?(Tests run:|Results:|Running com\.tryfun)' "$WORK_LOG" | tail -n 40 || true
           echo "PASS: tryfun-meta-admin compile & tests ($TEST_PATTERN)"
 
       - name: Clean workspace
