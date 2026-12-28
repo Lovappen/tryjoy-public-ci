@@ -18,6 +18,10 @@ on:
         description: Successful full gallery run attempt
         required: true
         type: string
+      capture_sha256:
+        description: Reviewed full gallery ZIP SHA-256 (64 lowercase hex characters)
+        required: true
+        type: string
 permissions: {}
 jobs:
   check:
@@ -46,6 +50,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           RUN_ID: ${{ inputs.capture_run_id }}
           ATTEMPT: ${{ inputs.capture_attempt }}
+          CAPTURE_SHA256: ${{ inputs.capture_sha256 }}
           GH_TOKEN: ${{ github.token }}
           DEBUG: ${{ runner.debug }}
         run: |
@@ -55,6 +60,7 @@ jobs:
           (
             [[ -z "$DEBUG" && "$DASHBOARD_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
             [[ "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9][0-9]{0,5}$ ]]
+            [[ "$CAPTURE_SHA256" =~ ^[a-f0-9]{64}$ ]]
             mkdir "$RUNNER_TEMP/arena-gallery-check"
             gh api "repos/Lovappen/tryjoy-public-ci/actions/runs/$RUN_ID/attempts/$ATTEMPT" |
               jq -er --argjson attempt "$ATTEMPT" '
@@ -63,6 +69,19 @@ jobs:
                   and (.path | split("@")[0]) == ".github/workflows/arena-action-gallery.yml"
                   and .actor.login == "LincolnTryJoy") | .updated_at
               ' > "$RUNNER_TEMP/arena-gallery-check/captured-at"
+            gh api --paginate --slurp "repos/Lovappen/tryjoy-public-ci/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" |
+              jq -e '
+                [
+                  "Fetch approved full asset snapshot",
+                  "Import approved assets",
+                  "Capture action screenshots and silent video",
+                  "Validate and pack final media only",
+                  "Transfer final media to existing private review draft"
+                ] as $required |
+                [.[].jobs[] | select(.name == "capture" and .status == "completed" and .conclusion == "success")] |
+                length == 1 and (.[0].steps | map(select(.status == "completed" and .conclusion == "success") | .name) |
+                  ($required - . | length == 0))
+              '
           ) >/dev/null 2>&1
       - name: Fetch exact public dashboard and temporary data
         env:
@@ -91,6 +110,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           RUN_ID: ${{ inputs.capture_run_id }}
           ATTEMPT: ${{ inputs.capture_attempt }}
+          CAPTURE_SHA256: ${{ inputs.capture_sha256 }}
         run: |
           set -euo pipefail
           umask 077
@@ -101,16 +121,17 @@ jobs:
             [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft and .tag_name == "arena-visual-review-20261223"')" == true ]]
             name="arena-action-gallery-full-${SOURCE_SHA}-$RUN_ID-$ATTEMPT.zip"
             asset="$(gh api --paginate --slurp "repos/$REPO/releases/$DRAFT/assets?per_page=100" |
-              jq -er --arg name "$name" '
+              jq -er --arg name "$name" --arg digest "sha256:$CAPTURE_SHA256" '
                 [ .[][] | select(.name == $name) ] |
                 select(length == 1) | .[0] |
-                select(.state == "uploaded" and .size > 0 and .size <= 268435456) | .id
+                select(.state == "uploaded" and .size > 0 and .size <= 268435456 and .digest == $digest) | .id
               ')"
             [[ "$asset" =~ ^[0-9]+$ ]]
             archive="$RUNNER_TEMP/arena-gallery-check/media.zip"
             curl --fail --silent --location --retry 2 --max-time 300 --max-filesize 268435456 \
               -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
               "https://api.github.com/repos/$REPO/releases/assets/$asset" --output "$archive"
+            printf '%s  %s\n' "$CAPTURE_SHA256" "$archive" | sha256sum --check --status
           ) >/dev/null 2>&1
       - name: Validate and extract only the expected gallery files
         run: |
@@ -174,7 +195,7 @@ jobs:
             ARENA_CHROME_EXECUTABLE="$root/chrome-linux64/chrome" "${smoke[@]}" >/dev/null 2>&1 || status=$?
           fi
           if ((status != 0)); then
-            [[ "$status" =~ ^(8[1-7]|9[0-9]|1[0-2][0-9]|13[0-6])$ ]] || status=60
+            [[ "$status" =~ ^(8[1-7]|9[0-9]|1[0-3][0-9]|14[0-2])$ ]] || status=60
             printf 'Dashboard gallery browser check failed (%s)\n' "$status"
             exit "$status"
           fi
