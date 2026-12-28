@@ -23,14 +23,14 @@ on:
         default: false
         type: boolean
       pocket_sdk_version:
-        description: Pocket Flutter open SDK version (e.g. 0.1.51)
+        description: Pocket Flutter open SDK version (e.g. 0.1.52)
         required: false
-        default: '0.1.51'
+        default: '0.1.52'
         type: string
       pocket_sdk_sha256:
         description: Expected SHA-256 hex digest of pocket-flutter-open-sdk-<version>.tar.gz
         required: false
-        default: '2e44589e2126c0d8b9079ddb337c0ba25e93fe8a9bb261f5389490d67763b32b'
+        default: '6f60b8c7e5c7ac3b98324dce16b9bc3e5fd3df8e3d0f4c036bea0351746d9b93'
         type: string
 
 permissions: {}
