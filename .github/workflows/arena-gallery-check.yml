@@ -70,7 +70,7 @@ jobs:
                   and .actor.login == "LincolnTryJoy") | .updated_at
               ' > "$RUNNER_TEMP/arena-gallery-check/captured-at"
             gh api --paginate --slurp "repos/Lovappen/tryjoy-public-ci/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" |
-              jq -e '
+              jq -er '
                 [
                   "Fetch approved full asset snapshot",
                   "Import approved assets",
@@ -79,9 +79,13 @@ jobs:
                   "Transfer final media to existing private review draft"
                 ] as $required |
                 [.[].jobs[] | select(.name == "capture" and .status == "completed" and .conclusion == "success")] |
-                length == 1 and (.[0].steps | map(select(.status == "completed" and .conclusion == "success") | .name) |
-                  ($required - . | length == 0))
-              '
+                select(length == 1) | .[0].steps |
+                select((map(select(.status == "completed" and .conclusion == "success") | .name) |
+                  ($required - . | length == 0))) |
+                map(select(.name == "Check the signed ThreeRT package against a pinned Linux Flutter host")) |
+                select(length == 1 and .[0].status == "completed") | .[0].conclusion |
+                if . == "success" then "wgpu" elif . == "skipped" then "cpu" else empty end
+              ' > "$RUNNER_TEMP/arena-gallery-check/renderer"
           ) >/dev/null 2>&1
       - name: Fetch exact public dashboard and temporary data
         env:
@@ -161,8 +165,14 @@ jobs:
           root="$RUNNER_TEMP/arena-gallery-check"
           cd "$root/dashboard"
           captured_at="$(cat "$root/captured-at")"
+          renderer_args=()
+          case "$(cat "$root/renderer")" in
+            cpu) ;;
+            wgpu) renderer_args+=(--renderer wgpu) ;;
+            *) exit 51 ;;
+          esac
           node scripts/ingest-arena-actions.mjs --source "$root/media" --pages-data "$root/pages-data" \
-            --source-sha "$SOURCE_SHA" --run-id "$RUN_ID" --attempt "$ATTEMPT" --captured-at "$captured_at" >/dev/null 2>&1 ||
+            --source-sha "$SOURCE_SHA" --run-id "$RUN_ID" --attempt "$ATTEMPT" --captured-at "$captured_at" "${renderer_args[@]}" >/dev/null 2>&1 ||
             { echo 'Dashboard gallery ingestion failed (56)'; exit 56; }
           node scripts/assemble-site.mjs --pages-data "$root/pages-data" --out "$root/site" >/dev/null 2>&1 ||
             { echo 'Dashboard assembly failed (57)'; exit 57; }
