@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       platforms:
-        description: Comma-separated platforms (web,ios,macos,android,windows,linux or all). Web, iOS and macOS also accept @macos-26
+        description: Comma-separated platforms (web,ios,macos,android,windows,linux or all). Web accepts @ubuntu-24.04 and Apple targets accept @macos-26
         required: false
         default: web,ios,macos,android,windows,linux
         type: string
@@ -99,7 +99,7 @@ jobs:
               if runner_override is not None:
                   overrides = {
                       "android": ("ubuntu-24.04", "macos-15"),
-                      "web": ("macos-15", "macos-26"),
+                      "web": ("macos-15", "macos-26", "ubuntu-24.04"),
                       "ios": ("macos-15", "macos-26"),
                       "macos": ("macos-15", "macos-26"),
                   }
