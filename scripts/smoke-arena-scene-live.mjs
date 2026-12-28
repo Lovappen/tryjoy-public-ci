@@ -143,6 +143,23 @@ try {
   assert.ok(await variant.isHidden());
   await checkPlayback("-luna-s4-0-threert-sdk.mp4", "-luna-s4-0-threert-source-curves.mp4", true);
 
+  phase = 183;
+  const manifestUrl = new URL("../../data/arena-scene-comparison.json", url);
+  const comparisonManifest = await page.request.get(manifestUrl.href, { maxRedirects: 0, timeout: 10_000 });
+  assert.ok(comparisonManifest.ok());
+  const hasSdkExport = Object.hasOwn(await comparisonManifest.json(), "sdkExport");
+  assert.equal(await right.locator('option[value="sdkexport"]').count(), Number(hasSdkExport));
+  if (hasSdkExport) {
+    await openComparison("sdkexport");
+    phase = 173;
+    assert.equal(await sdkVideos.nth(0).getAttribute("aria-label"), "ThreeRT CPU 软件离屏 · SDK 实验版 · 原 GLB · 同机位");
+    assert.equal(await sdkVideos.nth(1).getAttribute("aria-label"),
+      "ThreeRT CPU 软件离屏 · QA 播放 · Unity .anim 全片段位置、旋转与缩放曲线 · 同机位（非 Unity 录屏）");
+    assert.equal(await focus.getAttribute("aria-pressed"), "false");
+    assert.ok(await variant.isHidden());
+    await checkPlayback("-luna-s4-0-threert-sdk.mp4", "-luna-s4-0-threert-unity-export.mp4", true);
+  }
+
   phase = 186;
   await right.selectOption("scene");
   phase = 187;

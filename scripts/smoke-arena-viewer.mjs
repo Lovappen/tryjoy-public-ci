@@ -13,6 +13,7 @@ const staticUrls = new Set([
   new URL("favicon.ico", site).href,
   ...[
     "arena-viewer-engine.js",
+    "arena-motion.js",
     "three-r180/build/three.core.js",
     "three-r180/build/three.module.js",
     "three-r180/examples/jsm/loaders/GLTFLoader.js",
@@ -221,6 +222,43 @@ try {
   await pause.click();
   await play.waitFor({ state: "visible" });
 
+  // Check the two sources at the exact same ankle pose time, with a fixed
+  // camera. Keep the private file, screenshots and export in runner memory.
+  phase = 235;
+  await slider.evaluate(input => {
+    input.value = "2.7";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await button("脚踝特写").click();
+  const originalTime = await readTime();
+  const beforeImport = await snapshot();
+  const sourceA = button("A · 原 GLB");
+  const sourceB = button("B · Unity 导出曲线");
+  await dialog.locator("#arena-viewer-motion-file").setInputFiles(process.argv[5]);
+  await sourceB.waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForFunction(() => [...document.querySelectorAll("button")].some(
+    node => node.textContent === "B · Unity 导出曲线" && node.getAttribute("aria-pressed") === "true"));
+  phase = 236;
+  assert.ok(await play.isVisible());
+  assert.equal(await readTime(), originalTime);
+  assert.equal(await focus.getAttribute("aria-pressed"), "true");
+  assert.equal(await button("脚踝特写").getAttribute("aria-pressed"), "true");
+  const afterImport = await snapshot();
+  assertRendered(afterImport);
+  assertChanged(beforeImport, afterImport);
+  await sourceA.click();
+  assert.equal(await readTime(), originalTime);
+  assert.equal(await sourceA.getAttribute("aria-pressed"), "true");
+  const restored = await snapshot();
+  assertChanged(afterImport, restored);
+  await sourceB.click();
+  assert.equal(await readTime(), originalTime);
+  phase = 237;
+  const [download] = await Promise.all([
+    page.waitForEvent("download"), button("下载动画 JSON").click(),
+  ]);
+  assert.ok(download.url().startsWith("blob:") && download.suggestedFilename().endsWith(".json"));
+  await download.cancel();
   phase = 232;
   await button("关闭").click();
   await dialog.waitFor({ state: "hidden" });

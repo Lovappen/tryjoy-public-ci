@@ -3,7 +3,7 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 const [, , mode, directory, archive] = process.argv;
-const eightSecondModes = ['three-web', 'three-camera', 'three-curves', 'three-s4-curves', 'threert-curves'];
+const eightSecondModes = ['three-web', 'three-camera', 'three-curves', 'three-s4-curves', 'threert-curves', 'threert-export'];
 if (!['pilot', 'full', 'scene-web', ...eightSecondModes, 'threert-s4'].includes(mode) || !isAbsolute(directory ?? '') || !isAbsolute(archive ?? '')) process.exit(61);
 
 const roles = ['luna', 'kitsune', 'lilith', 'nako', 'queena', 'stella'];
