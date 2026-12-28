@@ -86,9 +86,11 @@ jobs:
           class SafeRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   url = urllib.parse.urlsplit(newurl)
+                  if url.scheme == "http" and url.netloc == "ccr-maz-1253687700.cos.ap-guangzhou.myqcloud.com":
+                      url = url._replace(scheme="https")
                   if "/blobs/" not in req.full_url or url.scheme != "https" or not (url.hostname or "").endswith((".myqcloud.com",".tencentyun.com",".tencentcos.cn")):
                       return None
-                  return urllib.request.Request(newurl)
+                  return urllib.request.Request(url.geturl())
           opener = urllib.request.build_opener(SafeRedirect)
           def get(path, auth):
               request = urllib.request.Request("https://"+host+path, headers={"Accept":media} if "/manifests/" in path else {})
