@@ -347,8 +347,8 @@ jobs:
           status=0
           timeout --kill-after=10s 1200s node games/arena/scripts/bench-retained-readback.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
-            if ((status == 124 || status == 137)); then status=208
-            elif ((status < 200 || status > 207)); then status=201
+            if ((status == 124 || status == 137)); then status=226
+            elif ((status < 200 || status > 225)); then status=201
             fi
             printf 'Software renderer readback check failed (%s)\n' "$status"
             exit "$status"
