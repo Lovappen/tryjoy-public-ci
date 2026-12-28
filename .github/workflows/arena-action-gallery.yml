@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, wgpu]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, wgpu, wgpu-web]
         default: pilot
       allow_reviewed_footwear_head:
         description: Confirm review of the current signed Arena footwear branch head
@@ -201,7 +201,9 @@ jobs:
             exit "$status"
           fi
       - name: Check the signed ThreeRT package against a pinned Linux Flutter host
-        if: inputs.mode == 'wgpu'
+        if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web'
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           umask 077
@@ -226,6 +228,9 @@ jobs:
           export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
           export ARENA_THREERT_LIBRARY="$host/libpocket_flutter.so" XDG_RUNTIME_DIR="$host"
           export WGPU_BACKEND=vulkan PYTHONDONTWRITEBYTECODE=1 NODE_NO_WARNINGS=1
+          if [[ "$MODE" == wgpu-web ]]; then
+            export ARENA_WGPU_REFERENCE=s2 ARENA_RETAINED_OUTPUT="$host/frames"
+          fi
           status=0
           timeout 300s node games/arena/scripts/check-retained-source.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
@@ -233,6 +238,30 @@ jobs:
             printf 'ThreeRT renderer check failed (%s)\n' "$status"
             exit "$status"
           fi
+      - name: Compare matched WebGL and WGPU material frames on the runner
+        if: inputs.mode == 'wgpu-web'
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          cd "$RUNNER_TEMP/arena-source"
+          export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package" NODE_NO_WARNINGS=1
+          export ARENA_RETAINED_OUTPUT="$RUNNER_TEMP/arena-host/frames"
+          export ARENA_RETAINED_WEB_METRICS="$RUNNER_TEMP/arena-host/comparison.json"
+          (cd games/arena/web &&
+            npm ci --ignore-scripts --no-audit --no-fund &&
+            node_modules/.bin/playwright install chromium) >/dev/null 2>&1 ||
+              { echo 'WebGL reference preparation failed (51)'; exit 51; }
+          status=0
+          timeout 300s node games/arena/scripts/check-retained-web.mjs >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 170 || status > 199)); then status=56; fi
+            printf 'WebGL and WGPU comparison failed (%s)\n' "$status"
+            exit "$status"
+          fi
+          [[ -s "$ARENA_RETAINED_WEB_METRICS" ]]
       - name: Set up Flutter for the isolated Scene probe
         if: inputs.mode == 'scene'
         uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
