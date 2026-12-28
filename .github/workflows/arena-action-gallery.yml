@@ -19,11 +19,19 @@ on:
         description: Confirm review of the signed resident-scene SDK integration head
         type: boolean
         default: false
+      fixed_camera:
+        description: Use the original fixed camera and representative frame as a gallery control
+        type: boolean
+        default: false
+      scene_macos_26:
+        description: Run the isolated Flutter Scene simulator on the hosted macOS 26 image
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   capture:
     if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
-    runs-on: ${{ inputs.mode == 'scene' && 'macos-15' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.mode == 'scene' && (inputs.scene_macos_26 && 'macos-26' || 'macos-15') || 'ubuntu-24.04' }}
     timeout-minutes: ${{ inputs.mode == 'scene' && 30 || 120 }}
     permissions:
       contents: read
@@ -250,6 +258,7 @@ jobs:
         if: inputs.mode == 'pilot' || inputs.mode == 'full'
         env:
           MODE: ${{ inputs.mode }}
+          FIXED_CAMERA: ${{ inputs.fixed_camera }}
         run: |
           set -euo pipefail
           umask 077
@@ -258,6 +267,7 @@ jobs:
           cd "$RUNNER_TEMP/arena-source"
           args=()
           if [[ "$MODE" == pilot ]]; then args+=(--pilot); fi
+          if [[ "$FIXED_CAMERA" == true ]]; then args+=(--fixed-camera); fi
           status=0
           node games/arena/scripts/capture-action-gallery.mjs --out "$RUNNER_TEMP/arena-gallery" "${args[@]}" >/dev/null 2>&1 || status=$?
           if ((status != 0)); then

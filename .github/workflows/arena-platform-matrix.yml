@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       platforms:
-        description: Comma-separated platforms (web,ios,macos,android,windows,linux or all)
+        description: Comma-separated platforms (web,ios,macos,android,windows,linux or all). Web, iOS and macOS also accept @macos-26
         required: false
         default: web,ios,macos,android,windows,linux
         type: string
@@ -97,7 +97,13 @@ jobs:
                   sys.exit(1)
               entry = dict(catalog[name])
               if runner_override is not None:
-                  if name != "android" or runner_override not in ("ubuntu-24.04", "macos-15"):
+                  overrides = {
+                      "android": ("ubuntu-24.04", "macos-15"),
+                      "web": ("macos-15", "macos-26"),
+                      "ios": ("macos-15", "macos-26"),
+                      "macos": ("macos-15", "macos-26"),
+                  }
+                  if runner_override not in overrides.get(name, ()):
                       sys.exit(1)
                   entry["runner"] = runner_override
               selected[name] = entry
