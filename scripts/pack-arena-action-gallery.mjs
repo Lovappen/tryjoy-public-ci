@@ -3,12 +3,13 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 const [, , mode, directory, archive] = process.argv;
-if (!['pilot', 'full', 'scene-web', 'three-web', 'three-camera', 'threert-s4'].includes(mode) || !isAbsolute(directory ?? '') || !isAbsolute(archive ?? '')) process.exit(61);
+const threeModes = ['three-web', 'three-camera', 'three-curves'];
+if (!['pilot', 'full', 'scene-web', ...threeModes, 'threert-s4'].includes(mode) || !isAbsolute(directory ?? '') || !isAbsolute(archive ?? '')) process.exit(61);
 
 const roles = ['luna', 'kitsune', 'lilith', 'nako', 'queena', 'stella'];
 const postureRoles = new Set(['kitsune', 'queena', 'stella']);
 const basenames = [];
-if (mode === 'scene-web' || mode === 'three-web' || mode === 'three-camera' || mode === 'threert-s4') {
+if (mode === 'scene-web' || threeModes.includes(mode) || mode === 'threert-s4') {
   basenames.push('luna-s4-0');
 } else if (mode === 'pilot') {
   basenames.push('luna-s2-0', 'luna-s2-1');
@@ -59,7 +60,7 @@ try {
       const seconds = Number(metadata.format?.duration);
       if (video.codec_name !== 'h264' || video.pix_fmt !== 'yuv420p' || video.width !== 360 || video.height !== 640
         || !(seconds > 0 && seconds <= 8.5)
-        || ((mode === 'three-web' || mode === 'three-camera') && Math.abs(seconds - 8) > 0.01)) process.exit(stage);
+        || (threeModes.includes(mode) && Math.abs(seconds - 8) > 0.01)) process.exit(stage);
     }
   }
   stage = 66;
