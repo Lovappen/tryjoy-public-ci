@@ -23,12 +23,17 @@ on:
         description: Export and check authored motion before rendering the full gallery
         type: boolean
         default: false
+      strain_control:
+        description: Choose the existing strain correction or its QA ablation for threert-export
+        type: choice
+        options: [default, 'on', 'off']
+        default: default
       allow_reviewed_footwear_head:
         description: Confirm review of the current signed Arena footwear branch head
         type: boolean
         default: false
       allow_reviewed_retained_head:
-        description: Confirm review of the signed SDK head (motion export head for full Unity galleries)
+        description: Confirm review of the signed SDK head (motion head for Unity galleries and strain QA)
         type: boolean
         default: false
       fixed_camera:
@@ -58,7 +63,10 @@ jobs:
         shell: bash
     steps:
       - name: Validate gallery options
-        if: (inputs.wgpu_gallery && inputs.mode != 'pilot' && inputs.mode != 'full') || (inputs.unity_motion && inputs.mode != 'full')
+        if: >-
+          (inputs.wgpu_gallery && inputs.mode != 'pilot' && inputs.mode != 'full') ||
+          (inputs.unity_motion && inputs.mode != 'full') ||
+          (inputs.strain_control != 'default' && inputs.mode != 'threert-export')
         run: exit 47
       - name: Check out public capture workflow support
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -91,6 +99,7 @@ jobs:
           ALLOW_FOOTWEAR_HEAD: ${{ inputs.allow_reviewed_footwear_head }}
           ALLOW_RETAINED_HEAD: ${{ inputs.allow_reviewed_retained_head }}
           UNITY_MOTION: ${{ inputs.unity_motion }}
+          STRAIN_CONTROL: ${{ inputs.strain_control }}
         run: |
           set -euo pipefail
           umask 077
@@ -99,15 +108,22 @@ jobs:
             [[ -z "$DEBUG" && "$REPO" == Lovappen/PocketFun && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$GH_TOKEN" ]]
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
             status="$(gh api "repos/$REPO/compare/$SHA...main" --jq '.status')"
-            if [[ "$UNITY_MOTION" == true || ( "$status" != ahead && "$status" != identical ) ]]; then
-              if [[ "$UNITY_MOTION" == true ]]; then
+            motion_head=false
+            case "$STRAIN_CONTROL" in
+              default) ;;
+              on|off) motion_head=true ;;
+              *) exit 41 ;;
+            esac
+            if [[ "$UNITY_MOTION" == true ]]; then motion_head=true; fi
+            if [[ "$motion_head" == true || ( "$status" != ahead && "$status" != identical ) ]]; then
+              if [[ "$motion_head" == true ]]; then
                 [[ "$ALLOW_RETAINED_HEAD:$ALLOW_FOOTWEAR_HEAD" == true:false ]] || exit 41
               fi
               case "$ALLOW_FOOTWEAR_HEAD:$ALLOW_RETAINED_HEAD" in
                 true:false) approved_ref=fix/arena-footwear-integrity ;;
                 false:true)
                   approved_ref=test/arena-sdk-retained
-                  if [[ "$UNITY_MOTION" == true ]]; then approved_ref=test/arena-sdk-motion; fi ;;
+                  if [[ "$motion_head" == true ]]; then approved_ref=test/arena-sdk-motion; fi ;;
                 *) exit 41 ;;
               esac
               branch_sha="$(gh api "repos/$REPO/git/ref/heads/$approved_ref" --jq '.object.sha')"
@@ -580,6 +596,7 @@ jobs:
           FIXED_CAMERA: ${{ inputs.fixed_camera }}
           CAMERA_POLICY: ${{ inputs.camera_policy }}
           WGPU_GALLERY: ${{ inputs.wgpu_gallery }}
+          STRAIN_CONTROL: ${{ inputs.strain_control }}
         run: |
           set -euo pipefail
           umask 077
@@ -591,7 +608,10 @@ jobs:
           case "$MODE" in
             threert-s4) args+=(--pilot --luna-s4) ;;
             threert-curves) args+=(--pilot --luna-s4 --sdk-curves) ;;
-            threert-export) args+=(--pilot --luna-s4 --sdk-export) ;;
+            threert-export)
+              args+=(--pilot --luna-s4 --sdk-export)
+              if [[ "$STRAIN_CONTROL" == off ]]; then export POCKETFUN_ABLATE_STRAIN=1; fi
+              ;;
           esac
           if [[ "$WGPU_GALLERY" == true ]]; then
             host="$RUNNER_TEMP/arena-host"
