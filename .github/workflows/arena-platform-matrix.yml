@@ -22,6 +22,10 @@ on:
         required: false
         default: false
         type: boolean
+      unity_motion_pilot:
+        description: Capture Luna S4 with the reviewed Unity motion export on iOS and Android
+        default: false
+        type: boolean
       include_assets:
         description: Import the approved full Arena asset snapshot for Linux or Android
         required: false
@@ -67,6 +71,7 @@ jobs:
           SHA: ${{ inputs.source_sha }}
           PLATFORMS: ${{ inputs.platforms }}
           INCLUDE_ASSETS: ${{ inputs.include_assets }}
+          UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot }}
           SAVE_SCREENSHOTS: ${{ inputs.save_screenshots }}
           SAVE_DIAGNOSTIC: ${{ inputs.save_diagnostic }}
           POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
@@ -80,7 +85,10 @@ jobs:
           if [[ "$INCLUDE_ASSETS" == true ]]; then
             [[ "$SAVE_SCREENSHOTS" != true && "$SAVE_DIAGNOSTIC" != true ]] || exit 44
           fi
-          matrix_json="$(python3 - "$PLATFORMS" "$INCLUDE_ASSETS" <<'PY'
+          if [[ "$UNITY_MOTION_PILOT" == true ]]; then
+            [[ "$INCLUDE_ASSETS" != true && "$SAVE_DIAGNOSTIC" != true ]] || exit 44
+          fi
+          matrix_json="$(python3 - "$PLATFORMS" "$INCLUDE_ASSETS" "$UNITY_MOTION_PILOT" <<'PY'
           import json, sys
 
           raw = (sys.argv[1] or "web,ios,macos,android,windows,linux").strip().lower()
@@ -112,6 +120,8 @@ jobs:
                   sys.exit(1)
               if sys.argv[2] == "true" and name not in ("linux", "android"):
                   sys.exit(1)
+              if sys.argv[3] == "true" and name not in ("ios", "android"):
+                  sys.exit(1)
               entry = dict(catalog[name])
               if runner_override is not None:
                   overrides = {
@@ -123,6 +133,8 @@ jobs:
                   if runner_override not in overrides.get(name, ()):
                       sys.exit(1)
                   entry["runner"] = runner_override
+              if sys.argv[3] == "true" and name == "android" and entry["runner"] != "ubuntu-24.04":
+                  sys.exit(1)
               if sys.argv[2] == "true" and entry["runner"] != "ubuntu-24.04":
                   sys.exit(1)
               selected[name] = entry
@@ -195,6 +207,7 @@ jobs:
           TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           SHA: ${{ inputs.source_sha }}
           INCLUDE_ASSETS: ${{ inputs.include_assets }}
+          UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot }}
           DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
@@ -209,7 +222,14 @@ jobs:
           mkdir -p "$src_dir"
           cd "$src_dir"
           (
-            if [[ "$INCLUDE_ASSETS" == true ]]; then
+            if [[ "$UNITY_MOTION_PILOT" == true ]]; then
+              [[ "$REPO" == Lovappen/PocketFun ]]
+              [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
+              retained="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-retained" --jq '.object.sha')"
+              [[ "$SHA" == "$retained" ]]
+              signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
+              [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
+            elif [[ "$INCLUDE_ASSETS" == true ]]; then
               [[ "$REPO" == Lovappen/PocketFun ]]
               [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
               status="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/compare/$SHA...main" --jq '.status')"
@@ -292,6 +312,11 @@ jobs:
             sudo chmod 666 /dev/kvm >/dev/null 2>&1 || true
           fi
 
+      - name: Prepare Android pilot screenshot validation
+        if: inputs.unity_motion_pilot && matrix.platform == 'android'
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends python3-pil >/dev/null 2>&1
+
       - name: Set up JDK 17 for Android
         if: matrix.platform == 'android'
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
@@ -315,6 +340,7 @@ jobs:
           (!inputs.include_assets || steps.import_assets.outcome == 'success')
         env:
           POCKET_ARENA_MATRIX_REPORT_PROBE: '1'
+          POCKETFUN_ARENA_UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot && '1' || '' }}
         run: |
           set -euo pipefail
           umask 077
@@ -334,6 +360,7 @@ jobs:
           (matrix.platform == 'web' || steps.build_native.outcome == 'success')
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
+          POCKETFUN_ARENA_UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot && '1' || '' }}
           ARENA_SAVE_DIAGNOSTIC: ${{ inputs.save_screenshots && inputs.save_diagnostic }}
           CUSTOM_LINUX_RUNTIME: ${{ matrix.platform == 'linux' && inputs.linux_runtime != '' }}
           POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
@@ -431,11 +458,13 @@ jobs:
         if: >-
           !inputs.include_assets &&
           inputs.save_screenshots &&
+          (!inputs.unity_motion_pilot || steps.run_platform.outcome == 'success') &&
           (success() || failure()) &&
           !cancelled() &&
           steps.fetch_source.outcome == 'success'
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
+          UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot }}
           PLATFORM_OUTCOME: ${{ steps.run_platform.outcome }}
           SAVE_DIAGNOSTIC: ${{ inputs.save_diagnostic && steps.run_platform.outcome == 'failure' }}
           REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
@@ -462,7 +491,13 @@ jobs:
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]] || exit 80
 
             release_tag=""
-            if release_json="$(gh api "repos/$REPO/releases?per_page=30" 2>/dev/null)"; then
+            if [[ "$UNITY_MOTION_PILOT" == true ]]; then
+              probe="$RUNNER_TEMP/arena-native-probe-status"
+              [[ ! -e "$probe" && ! -L "$probe" ]] || exit 81
+              [[ "$REPO" == Lovappen/PocketFun && "$DRAFT" =~ ^[0-9]+$ ]] || exit 81
+              [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft and .tag_name == "arena-visual-review-20261223"')" == true ]] || exit 81
+              release_tag="$DRAFT_TAG"
+            elif release_json="$(gh api "repos/$REPO/releases?per_page=30" 2>/dev/null)"; then
               release_tag="$(printf '%s' "$release_json" | node -e '
                 const fs = require("node:fs");
                 const tag = process.argv[1];
@@ -485,6 +520,13 @@ jobs:
               cp -- "$file_path" "$staged" || exit "$err_code"
               gh release upload "$release_tag" "$staged" --repo "$REPO" --clobber >/dev/null 2>&1 || exit "$err_code"
               rm -f -- "$staged"
+            }
+
+            upload_pilot_asset() {
+              local asset_name="$1" file_path="$2" content_type="$3" err_code="$4"
+              curl --fail --silent --output /dev/null --retry 2 --max-time 120 \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: $content_type" \
+                --data-binary "@$file_path" "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=$asset_name" || exit "$err_code"
             }
 
             if [[ "$SAVE_DIAGNOSTIC" == true ]]; then
@@ -677,12 +719,22 @@ jobs:
           NODE
               fi
               for image in "${images[@]}"; do
-                asset_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${image}"
-                upload_asset "$asset_name" "$image" 84
+                if [[ "$UNITY_MOTION_PILOT" == true ]]; then
+                  asset_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-luna-s4-export-${image}"
+                  upload_pilot_asset "$asset_name" "$image" image/png 84
+                else
+                  asset_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${image}"
+                  upload_asset "$asset_name" "$image" 84
+                fi
               done
               if [[ -n "$clean_metrics" ]]; then
-                metrics_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${TARGET_PLATFORM}-metrics.json"
-                upload_asset "$metrics_name" "$clean_metrics" 89
+                if [[ "$UNITY_MOTION_PILOT" == true ]]; then
+                  metrics_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-luna-s4-export-${TARGET_PLATFORM}-metrics.json"
+                  upload_pilot_asset "$metrics_name" "$clean_metrics" application/json 89
+                else
+                  metrics_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${TARGET_PLATFORM}-metrics.json"
+                  upload_asset "$metrics_name" "$clean_metrics" 89
+                fi
                 rm -f "$clean_metrics"
               fi
             fi
