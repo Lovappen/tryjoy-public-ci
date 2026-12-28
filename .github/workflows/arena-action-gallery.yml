@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, scene-android, wgpu, wgpu-web, wgpu-full]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, scene-android, wgpu, wgpu-web, wgpu-full, wgpu-bench]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -61,7 +61,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify optional official Linux runtime artifact
-        if: inputs.linux_runtime != '' && (inputs.wgpu_gallery || inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full')
+        if: inputs.linux_runtime != '' && (inputs.wgpu_gallery || inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full' || inputs.mode == 'wgpu-bench')
         env:
           LINUX_RUNTIME: ${{ inputs.linux_runtime }}
           GH_TOKEN: ${{ github.token }}
@@ -231,7 +231,7 @@ jobs:
             exit "$status"
           fi
       - name: Check the signed ThreeRT package against a pinned Linux Flutter host
-        if: inputs.wgpu_gallery || inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full'
+        if: inputs.wgpu_gallery || inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full' || inputs.mode == 'wgpu-bench'
         env:
           CUSTOM_RUNTIME: ${{ inputs.linux_runtime != '' }}
         run: |
@@ -325,6 +325,34 @@ jobs:
             exit "$status"
           fi
           [[ -s "$ARENA_RETAINED_WEB_METRICS" ]]
+      - name: Verify software Vulkan and SwiftShader readback on the same runner
+        if: inputs.mode == 'wgpu-bench'
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          cd "$RUNNER_TEMP/arena-source"
+          host="$RUNNER_TEMP/arena-host"
+          icd=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if [[ ! -f "$icd" ]]; then icd=/usr/share/vulkan/icd.d/lvp_icd.json; fi
+          [[ -f "$icd" ]] || exit 201
+          export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
+          export ARENA_THREERT_LIBRARY="$host/libpocket_flutter.so" XDG_RUNTIME_DIR="$host"
+          export WGPU_BACKEND=vulkan VK_DRIVER_FILES="$icd" PYTHONDONTWRITEBYTECODE=1 NODE_NO_WARNINGS=1
+          (cd games/arena/web &&
+            npm ci --ignore-scripts --no-audit --no-fund &&
+            node_modules/.bin/playwright install chromium) >/dev/null 2>&1 || exit 201
+          status=0
+          timeout --kill-after=10s 1200s node games/arena/scripts/bench-retained-readback.mjs >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status == 124 || status == 137)); then status=208
+            elif ((status < 200 || status > 207)); then status=201
+            fi
+            printf 'Software renderer readback check failed (%s)\n' "$status"
+            exit "$status"
+          fi
       - name: Prepare KVM and tools for the isolated Android Scene probe
         if: inputs.mode == 'scene-android'
         run: |
