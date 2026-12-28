@@ -19,12 +19,16 @@ on:
         description: Use the verified Vulkan runtime for pilot or full gallery rendering
         type: boolean
         default: false
+      unity_motion:
+        description: Export and check authored motion before rendering the full gallery
+        type: boolean
+        default: false
       allow_reviewed_footwear_head:
         description: Confirm review of the current signed Arena footwear branch head
         type: boolean
         default: false
       allow_reviewed_retained_head:
-        description: Confirm review of the signed resident-scene SDK integration head
+        description: Confirm review of the signed SDK head (motion export head for full Unity galleries)
         type: boolean
         default: false
       fixed_camera:
@@ -53,8 +57,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Validate WGPU gallery mode
-        if: inputs.wgpu_gallery && inputs.mode != 'pilot' && inputs.mode != 'full'
+      - name: Validate gallery options
+        if: (inputs.wgpu_gallery && inputs.mode != 'pilot' && inputs.mode != 'full') || (inputs.unity_motion && inputs.mode != 'full')
         run: exit 47
       - name: Check out public capture workflow support
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -86,6 +90,7 @@ jobs:
           DEBUG: ${{ runner.debug }}
           ALLOW_FOOTWEAR_HEAD: ${{ inputs.allow_reviewed_footwear_head }}
           ALLOW_RETAINED_HEAD: ${{ inputs.allow_reviewed_retained_head }}
+          UNITY_MOTION: ${{ inputs.unity_motion }}
         run: |
           set -euo pipefail
           umask 077
@@ -94,10 +99,15 @@ jobs:
             [[ -z "$DEBUG" && "$REPO" == Lovappen/PocketFun && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$GH_TOKEN" ]]
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
             status="$(gh api "repos/$REPO/compare/$SHA...main" --jq '.status')"
-            if [[ "$status" != ahead && "$status" != identical ]]; then
+            if [[ "$UNITY_MOTION" == true || ( "$status" != ahead && "$status" != identical ) ]]; then
+              if [[ "$UNITY_MOTION" == true ]]; then
+                [[ "$ALLOW_RETAINED_HEAD:$ALLOW_FOOTWEAR_HEAD" == true:false ]] || exit 41
+              fi
               case "$ALLOW_FOOTWEAR_HEAD:$ALLOW_RETAINED_HEAD" in
                 true:false) approved_ref=fix/arena-footwear-integrity ;;
-                false:true) approved_ref=test/arena-sdk-retained ;;
+                false:true)
+                  approved_ref=test/arena-sdk-retained
+                  if [[ "$UNITY_MOTION" == true ]]; then approved_ref=test/arena-sdk-motion; fi ;;
                 *) exit 41 ;;
               esac
               branch_sha="$(gh api "repos/$REPO/git/ref/heads/$approved_ref" --jq '.object.sha')"
@@ -116,9 +126,20 @@ jobs:
             git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
             rm -rf .git
           ) >/dev/null 2>&1
+      - name: Test native PAK interpolation
+        if: inputs.unity_motion
+        run: |
+          set -euo pipefail
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          cd "$RUNNER_TEMP/arena-source"
+          node --test --test-reporter=tap --test-name-pattern='^native PAK animation ' games/arena/native-render.test.ts 2>/dev/null |
+            awk '/^ok [0-9]+ - native PAK animation / && !/# (SKIP|TODO)/ { passed++ }
+                 /^# pass [1-9][0-9]*$/ { total = $3 }
+                 END { exit !(passed > 0 && total == passed) }' || { echo 'Arena native sampling failed (68)'; exit 68; }
       - name: Fetch approved full asset snapshot
         if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full' || inputs.mode == 'wgpu-full'
         env:
+          UNITY_MOTION: ${{ inputs.unity_motion }}
           REPO: ${{ secrets.GUEST_ASSET_REPOSITORY }}
           SHA: ${{ secrets.GUEST_ASSET_SHA }}
           PATHS: ${{ secrets.GUEST_ASSET_PATHS }}
@@ -135,12 +156,31 @@ jobs:
             git init -q
             git remote add origin "https://github.com/$REPO.git"
             printf '%s\n' "$PATHS" | git sparse-checkout set --stdin
+            if [[ "$UNITY_MOTION" == true ]]; then
+              list="$RUNNER_TEMP/arena-source/games/arena/import/unity-motion-paths.txt"
+              [[ -f "$list" && ! -L "$list" ]]
+              mapfile -t paths < "$list"
+              [[ "${#paths[@]}" == 7 && "${paths[0]}" =~ ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)+$ ]]
+              [[ "$(printf '%s\n' "${paths[@]:1}" | sort -u | wc -l)" -eq 6 ]]
+              for dir in "${paths[@]:1}"; do
+                [[ "$dir" == "${paths[0]}/"* && "$dir" =~ ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)+$ ]]
+              done
+              git sparse-checkout add -- "${paths[@]:1}"
+            fi
             auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
             git fetch -q --depth=1 --filter=blob:none --no-tags origin "$SHA"
             [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
             git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
             rm -rf .git
+            if [[ "$UNITY_MOTION" == true ]]; then
+              for dir in "${paths[@]:1}"; do
+                [[ -d "$dir" && "$(realpath "$dir")" == "$PWD/$dir" ]]
+                for clip in "$dir"/*.anim; do
+                  [[ -f "$clip" && ! -L "$clip" && -s "$clip" ]]
+                done
+              done
+            fi
             gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/arena-input.zip"
           ) >/dev/null 2>&1
       - name: Prepare media tools and pinned PNG codec
@@ -184,12 +224,35 @@ jobs:
           ) >/dev/null 2>&1
       - name: Import approved assets
         if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full' || inputs.mode == 'wgpu-full'
+        env:
+          UNITY_MOTION: ${{ inputs.unity_motion }}
         run: |
           set -euo pipefail
+          if [[ "$UNITY_MOTION" == true ]]; then
+            IFS= read -r motion_dir < "$RUNNER_TEMP/arena-source/games/arena/import/unity-motion-paths.txt"
+            export POCKETFUN_ARENA_UNITY_MOTION_ROOT="$RUNNER_TEMP/arena-input/$motion_dir"
+            echo "::add-mask::$POCKETFUN_ARENA_UNITY_MOTION_ROOT"
+            printf 'POCKETFUN_ARENA_UNITY_MOTION_ROOT=%s\n' "$POCKETFUN_ARENA_UNITY_MOTION_ROOT" >> "$GITHUB_ENV"
+          fi
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
           export GUEST_ASSET_ROOT="$RUNNER_TEMP/arena-input" ARENA_LEGACY_LFS_ZIP="$RUNNER_TEMP/arena-input.zip"
           cd "$RUNNER_TEMP/arena-source"
           npm run check:assets >/dev/null 2>&1 || { echo 'Approved asset import failed (43)'; exit 43; }
+      - name: Verify complete native motion pack
+        if: inputs.unity_motion
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
+          cd "$RUNNER_TEMP/arena-source"
+          status=0
+          node games/arena/scripts/check-motion-pack.mjs >/dev/null 2>&1 || status=$?
+          if ((status)); then
+            if ((status < 100 || status > 219)); then status=69; fi
+            printf 'Arena native motion pack failed (%s)\n' "$status"
+            exit "$status"
+          fi
       - name: Verify live viewer with the reviewed local model
         if: inputs.mode == 'viewer-live'
         timeout-minutes: 8
