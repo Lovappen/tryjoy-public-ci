@@ -51,7 +51,7 @@ jobs:
             [[ -n "${ANDROID_HOME:-}" && -d "${JAVA_HOME_17_X64:-}" && -c /dev/kvm ]]
             export JAVA_HOME="$JAVA_HOME_17_X64"
             export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$PATH"
-            java -version 2>&1 | grep -q 'version "17\.'
+            java -version 2>&1 | grep 'version "17\.'
             image='system-images;android-35;google_apis;x86_64'
             umask 022
             sudo apt-get update
@@ -240,9 +240,10 @@ jobs:
             --ro-bind /usr/bin /usr/bin
             --ro-bind /usr/lib /usr/lib
             --symlink usr/bin /bin
-            --symlink usr/lib /lib
-            --symlink usr/lib64 /lib64
-            --ro-bind-try /usr/lib64 /usr/lib64
+            --ro-bind /usr/lib /lib
+            --ro-bind "$(realpath /lib64/ld-linux-x86-64.so.2)" /lib64/ld-linux-x86-64.so.2
+            --ro-bind-try /etc/passwd /etc/passwd
+            --ro-bind-try /etc/group /etc/group
             --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache
             --ro-bind "$source" "$source"
             --ro-bind "$RUNNER_TEMP/private-pub" "$RUNNER_TEMP/private-pub"
@@ -255,15 +256,28 @@ jobs:
           if [[ -e /usr/bin/adb ]]; then
             sandbox_mounts+=(--ro-bind /dev/null /usr/bin/adb)
           fi
-          sudo --non-interactive /usr/bin/bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts \
+          # Make root-created mount parents traversable after dropping privileges.
+          umask 022
+          sandbox=(sudo --non-interactive /usr/bin/bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts \
             --unshare-cgroup-try --die-with-parent --new-session \
-            --cap-add CAP_SETUID --cap-add CAP_SETGID --proc /proc --dev /dev --tmpfs /tmp \
+            --cap-add CAP_SETUID --cap-add CAP_SETGID --proc /proc --dev /dev --perms 1777 --tmpfs /tmp \
             "${sandbox_mounts[@]}" --remount-ro / --chdir "$source" -- \
             /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
             /usr/bin/env -i "PATH=$sdk/bin:$java/bin:/usr/bin:/bin" "JAVA_HOME=$java" \
             ANDROID_HOME=/android-sdk HOME=/tmp TMPDIR=/tmp \
-            "ANDROID_AUDIT_SHELL=$shell" ANDROID_AUDIT_APK=/out/android-audit.apk \
-            /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
+            "ANDROID_AUDIT_SHELL=$shell" ANDROID_AUDIT_APK=/out/android-audit.apk)
+          # The preflight executes only fixed system commands. Never print private tool output.
+          "${sandbox[@]}" /bin/bash -c 'test -x /usr/bin/python3 && test -w /tmp && test -w /out' >/dev/null 2>"$output/preflight" || status=$?
+          printf 'Android sandbox startup exit: %d\n' "$status"
+          if [[ "$status" != 0 ]]; then
+            for diagnostic in 'shared libraries' 'Permission denied' 'No such file' 'Operation not permitted' 'setpriv:' 'bwrap:'; do
+              if grep -Fq "$diagnostic" "$output/preflight"; then echo "Sandbox diagnostic $diagnostic"; fi
+            done
+            exit "$status"
+          fi
+          rm -f "$output/preflight"
+          "${sandbox[@]}" /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
+          umask 077
           printf 'Private Android APK build exit: %d\n' "$status"
           exit "$status"
 
