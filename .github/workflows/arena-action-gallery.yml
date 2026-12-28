@@ -550,7 +550,7 @@ jobs:
           status=0
           node games/arena/scripts/capture-action-gallery.mjs --out "$RUNNER_TEMP/arena-gallery" "${args[@]}" >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
-            [[ "$status" =~ ^(7[1-6]|9[0-9]|10[0-9]|11[0-3])$ ]] || status=47
+            [[ "$status" =~ ^(7[1-6]|9[0-9]|10[0-9]|11[0-4])$ ]] || status=47
             printf 'Arena action capture failed (%s)\n' "$status"
             exit "$status"
           fi
