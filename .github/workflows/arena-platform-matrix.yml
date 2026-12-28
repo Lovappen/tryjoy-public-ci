@@ -325,7 +325,10 @@ jobs:
             stage_root="$(cygpath -u "$stage_root")"
           fi
           shot_dir="$stage_root/arena-comparison"
-          [[ -d "$shot_dir" ]] || exit 0
+          if [[ ! -d "$shot_dir" ]]; then
+            [[ "$TARGET_PLATFORM" != ios || "$PLATFORM_OUTCOME" != success ]] || exit 85
+            exit 0
+          fi
           (
             cd "$shot_dir"
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]] || exit 80
@@ -389,30 +392,26 @@ jobs:
             fi
 
             if [[ "$PLATFORM_OUTCOME" == success ]]; then
-              count=0
-              for idx in 1 2; do
-                image="${TARGET_PLATFORM}-${idx}.png"
-                [[ -f "$image" && ! -L "$image" ]] || continue
-                node - "$image" <<'NODE' || exit 82
-                const fs = require("node:fs");
-                const p = process.argv[2];
+              images=("${TARGET_PLATFORM}-1.png" "${TARGET_PLATFORM}-2.png")
+              [[ -f "${images[0]}" && ! -L "${images[0]}" && -f "${images[1]}" && ! -L "${images[1]}" ]] || exit 85
+              node - "${images[@]}" <<'NODE' || exit 82
+              const fs = require("node:fs");
+              const paths = process.argv.slice(2);
+              const png = Buffer.from("89504e470d0a1a0a", "hex");
+              const iend = Buffer.from("0000000049454e44ae426082", "hex");
+              const frames = paths.map(p => {
                 const st = fs.lstatSync(p);
-                if (!st.isFile() || st.isSymbolicLink() || st.size < 64 || st.size >= 8388608) process.exit(1);
+                if (!st.isFile() || st.size < 64 || st.size >= 8388608) process.exit(1);
                 const buf = fs.readFileSync(p);
-                const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-                if (!buf.subarray(0, 8).equals(sig)) process.exit(1);
-                if (buf.toString("ascii", 12, 16) !== "IHDR") process.exit(1);
+                if (!buf.subarray(0, 8).equals(png) || buf.toString("ascii", 12, 16) !== "IHDR" ||
+                    !buf.subarray(buf.length - 12).equals(iend)) process.exit(1);
                 const width = buf.readUInt32BE(16);
                 const height = buf.readUInt32BE(20);
                 if (width < 1 || width > 8192 || height < 1 || height > 8192) process.exit(1);
-                const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-                if (!buf.subarray(buf.length - 12).equals(iend)) process.exit(1);
+                return buf;
+              });
+              if (frames[0].equals(frames[1])) process.exit(1);
           NODE
-                asset_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${image}"
-                upload_asset "$asset_name" "$image" 84
-                count=$((count + 1))
-              done
-              [[ "$count" -eq 2 ]] || exit 85
 
               metrics_src=""
               for candidate in "${TARGET_PLATFORM}-metrics.json" "native-metrics.json" "metrics.json"; do
@@ -423,6 +422,8 @@ jobs:
                 fi
               done
 
+              [[ "$TARGET_PLATFORM" != ios || "$metrics_src" == ios-metrics.json ]] || exit 88
+              clean_metrics=""
               if [[ -n "$metrics_src" ]]; then
                 clean_metrics="$shot_dir/.sanitized-metrics.json"
                 node - "$metrics_src" "$TARGET_PLATFORM" "$clean_metrics" <<'NODE' || exit 88
@@ -540,11 +541,18 @@ jobs:
                 }
 
                 const clean = Object.fromEntries(entries);
+                if (platform === "ios" && !Object.keys(clean).some(key => allowedNumeric.has(key))) process.exit(1);
                 if (typeof clean.frameMsP50 === "number" && typeof clean.frameMsP95 === "number" && clean.frameMsP95 < clean.frameMsP50) {
                   process.exit(1);
                 }
                 fs.writeFileSync(dst, JSON.stringify(clean) + "\n", "utf8");
           NODE
+              fi
+              for image in "${images[@]}"; do
+                asset_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${image}"
+                upload_asset "$asset_name" "$image" 84
+              done
+              if [[ -n "$clean_metrics" ]]; then
                 metrics_name="${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${TARGET_PLATFORM}-metrics.json"
                 upload_asset "$metrics_name" "$clean_metrics" 89
                 rm -f "$clean_metrics"
