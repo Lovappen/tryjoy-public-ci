@@ -3,8 +3,8 @@ on:
   workflow_dispatch:
 permissions: {}
 env:
-  SOURCE_SHA: '1baf140120e07adbad002f0467d0213e0a8f6423'
-  SOURCE_TREE: '8b86815668dc6294f0ed2b6a03148198b193422a'
+  SOURCE_SHA: 'abede6fa4b2d3b9ef97b131d65a42670037a32d6'
+  SOURCE_TREE: '15f70e2a1c7acad8a8bd26aa64f628187c214609'
   PREVIOUS_DIGEST: 'sha256:4c58946fae77c514fa5c89076ded500f36187f6d800f9f51981eca0a85bc9b92'
   CANDIDATE_DIGEST: 'sha256:b8225f74b8ad5543c9b2817d0eb94e9aa481f9149881d211cbc273dc4bb506a4'
 jobs:
@@ -144,7 +144,7 @@ jobs:
           w="$RUNNER_TEMP/offline-stream"
           jdk="${JAVA_HOME_8_X64:?}"
           [[ -x "$jdk/bin/javac" ]]
-          fixture=docker.io/library/python@sha256:fbf2c61c22a913e496b04e7cba07834d2b927f92970b5d2b68fdb1f648773474
+          fixture=docker.io/library/python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
           timeout 3m docker pull "$fixture" >/dev/null 2>&1
           status=0
           timeout -k 10s 6m docker run --rm --network none --read-only --cap-drop ALL \
