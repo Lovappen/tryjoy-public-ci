@@ -96,14 +96,20 @@ jobs:
             rm -rf .git
             gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/arena-input.zip"
           ) >/dev/null 2>&1
-      - name: Prepare media tools and pinned PNG encoder
-        if: inputs.mode == 'pilot' || inputs.mode == 'full'
+      - name: Prepare media tools and pinned PNG codec
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           umask 077
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! command -v zip >/dev/null ||
-            ! command -v convert >/dev/null; then
-            (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg imagemagick zip) >/dev/null 2>&1 ||
+          packages=()
+          if ! command -v convert >/dev/null; then packages+=(imagemagick); fi
+          if [[ "$MODE" == pilot || "$MODE" == full ]]; then
+            if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then packages+=(ffmpeg); fi
+            if ! command -v zip >/dev/null; then packages+=(zip); fi
+          fi
+          if ((${#packages[@]})); then
+            (sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}") >/dev/null 2>&1 ||
               { echo 'Media tools installation failed (44)'; exit 44; }
           fi
           png="$RUNNER_TEMP/arena-pngjs"
@@ -128,15 +134,6 @@ jobs:
             tar -xzf "$archive" -C "$png" --no-same-owner --no-same-permissions --verbatim-files-from -T "$png/members"
             rm -- "$archive" "$png/members"
           ) >/dev/null 2>&1
-      - name: Prepare approved asset importer for mesh checks
-        if: inputs.mode == 'mesh-full'
-        run: |
-          set -euo pipefail
-          umask 077
-          if ! command -v convert >/dev/null; then
-            (sudo apt-get update && sudo apt-get install -y --no-install-recommends imagemagick) >/dev/null 2>&1 ||
-              { echo 'Mesh check preparation failed (50)'; exit 50; }
-          fi
       - name: Import approved assets
         if: inputs.mode == 'full' || inputs.mode == 'mesh-full'
         run: |
@@ -153,10 +150,11 @@ jobs:
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
           cd "$RUNNER_TEMP/arena-source" >/dev/null 2>&1 ||
             { echo 'Arena mesh check failed (50)'; exit 50; }
+          export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
           status=0
           node games/arena/footwear-integrity.test.ts --mesh-check >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
-            if ((status < 101 || status > 141)); then status=50; fi
+            if ((status < 101 || status > 145)); then status=50; fi
             printf 'Arena mesh check failed (%s)\n' "$status"
             exit "$status"
           fi
