@@ -15,6 +15,7 @@ try {
   phase = 172;
   const response = await page.goto(url, { waitUntil: "domcontentloaded" });
   assert.ok(response?.ok() && page.url() === url);
+  phase = 180;
   const dialog = page.getByRole("dialog");
   const pair = dialog.locator(".arena-scene-pair");
   await pair.waitFor({ state: "visible" });
@@ -58,7 +59,7 @@ try {
     });
   }
   await checkPlayback("-luna-s4-0.mp4");
-  const variant = pair.getByRole("combobox", { name: "ThreeRT 版本", exact: true });
+  const variant = pair.getByRole("combobox", { name: "ThreeRT 版本", exact: true, includeHidden: true });
   if (await variant.count()) {
     phase = 173;
     await variant.selectOption({ label: "SDK 实验版" });
@@ -86,12 +87,14 @@ try {
   expected.searchParams.delete("compare");
   await page.waitForURL(expected.href);
   async function openComparison(source) {
-    phase = 172;
+    phase = 181;
     const comparisonUrl = new URL(url);
     comparisonUrl.searchParams.set("compare", source);
     const comparisonResponse = await page.goto(comparisonUrl.href, { waitUntil: "domcontentloaded" });
     assert.ok(comparisonResponse?.ok() && page.url() === comparisonUrl.href);
+    phase = 182;
     await pair.waitFor({ state: "visible" });
+    phase = 183;
     assert.equal(await right.inputValue(), source);
   }
 
@@ -116,16 +119,19 @@ try {
     await checkPlayback(leftSuffix, s4CurvesSuffix, true);
   }
 
+  const originalCurvesLabel = "Three.js WebGL · 原机位 · 7 条原旋转曲线切线近似（非 Unity 录屏）";
+  await openComparison("curveview");
+  await checkCurveComparison(originalCurvesLabel, "-luna-s4-0-threejs-source-curves.mp4");
+
   await openComparison("s4curves");
   await checkCurveComparison("Three.js · S4 近似机位 · 原 GLB（非 Unity 录屏）", "-luna-s4-0-threejs-s4-camera.mp4");
 
-  phase = 172;
+  phase = 184;
   await right.selectOption("curveview");
-  await page.waitForURL(current => current.searchParams.get("compare") === "curveview");
-  const originalCurvesLabel = "Three.js WebGL · 原机位 · 7 条原旋转曲线切线近似（非 Unity 录屏）";
-  await checkCurveComparison(originalCurvesLabel, "-luna-s4-0-threejs-source-curves.mp4");
-
-  await openComparison("curveview");
+  phase = 185;
+  const curveViewUrl = new URL(url);
+  curveViewUrl.searchParams.set("compare", "curveview");
+  await page.waitForURL(curveViewUrl.href);
   await checkCurveComparison(originalCurvesLabel, "-luna-s4-0-threejs-source-curves.mp4");
 
   await openComparison("sdkcurves");
@@ -137,8 +143,9 @@ try {
   assert.ok(await variant.isHidden());
   await checkPlayback("-luna-s4-0-threert-sdk.mp4", "-luna-s4-0-threert-source-curves.mp4", true);
 
-  phase = 172;
+  phase = 186;
   await right.selectOption("scene");
+  phase = 187;
   await page.waitForURL(url);
   await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-flutter-scene.mp4", true);
 } catch {
