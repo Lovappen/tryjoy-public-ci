@@ -46,7 +46,8 @@ try {
       await page.waitForFunction(() => {
         const videos = [...document.querySelectorAll(".arena-scene-pair video")];
         return videos.length === 2 && videos.every(video => !video.paused && !video.seeking &&
-          video.currentTime >= 2.32 && video.currentTime < 2.49);
+          video.currentTime >= 2.32 && video.currentTime < 2.49)
+          && Math.abs(videos[0].currentTime - videos[1].currentTime) <= 1 / 12;
       });
     }
     phase = 175;
@@ -64,7 +65,6 @@ try {
     await checkPlayback("-luna-s4-0-threert-sdk.mp4");
   }
   const right = pair.getByRole("combobox", { name: "右侧对照来源", exact: true });
-  const hasThreeWeb = await right.locator('option[value="threejs"]').count();
 
   phase = 176;
   await dialog.getByRole("button", { name: "播放短视频", exact: true }).click();
@@ -85,15 +85,27 @@ try {
   expected.searchParams.delete("action");
   expected.searchParams.delete("compare");
   await page.waitForURL(expected.href);
-  if (hasThreeWeb) {
+  async function openComparison(source) {
     phase = 172;
-    const webUrl = new URL(url);
-    webUrl.searchParams.set("compare", "threejs");
-    const webResponse = await page.goto(webUrl.href, { waitUntil: "domcontentloaded" });
-    assert.ok(webResponse?.ok() && page.url() === webUrl.href);
+    const comparisonUrl = new URL(url);
+    comparisonUrl.searchParams.set("compare", source);
+    const comparisonResponse = await page.goto(comparisonUrl.href, { waitUntil: "domcontentloaded" });
+    assert.ok(comparisonResponse?.ok() && page.url() === comparisonUrl.href);
     await pair.waitFor({ state: "visible" });
-    assert.equal(await right.inputValue(), "threejs");
-    await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-threejs-web.mp4", true);
+    assert.equal(await right.inputValue(), source);
+  }
+
+  await openComparison("threejs");
+  await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-threejs-web.mp4", true);
+
+  if (await right.locator('option[value="camera"]').count()) {
+    await openComparison("camera");
+    await checkPlayback("-luna-s4-0-threejs-web.mp4", "-luna-s4-0-threejs-s4-camera.mp4", true);
+
+    phase = 172;
+    await right.selectOption("scene");
+    await page.waitForURL(url);
+    await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-flutter-scene.mp4", true);
   }
 } catch {
   process.exitCode = phase;
