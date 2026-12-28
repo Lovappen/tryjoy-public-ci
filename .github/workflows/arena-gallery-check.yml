@@ -174,7 +174,7 @@ jobs:
             ARENA_CHROME_EXECUTABLE="$root/chrome-linux64/chrome" "${smoke[@]}" >/dev/null 2>&1 || status=$?
           fi
           if ((status != 0)); then
-            [[ "$status" =~ ^(8[1-7]|9[0-9]|10[0-9]|11[0-5])$ ]] || status=60
+            [[ "$status" =~ ^(8[1-7]|9[0-9]|1[01][0-9]|12[01])$ ]] || status=60
             printf 'Dashboard gallery browser check failed (%s)\n' "$status"
             exit "$status"
           fi
