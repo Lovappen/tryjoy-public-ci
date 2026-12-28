@@ -1,0 +1,313 @@
+name: Isolated Android simulator
+run-name: Android simulator
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Approved full private revision
+        type: string
+        required: true
+permissions: {}
+jobs:
+  simulator:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Validate dispatch and runner
+        env:
+          SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
+          SHA: ${{ inputs.source_sha }}
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
+          HOST: ${{ runner.environment }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          [[ "$HOST" == github-hosted && -z "$DEBUG" ]]
+          [[ "$SOURCE" =~ ^Lovappen/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$APP_PATH" =~ ^[A-Za-z0-9_-]+$ ]]
+
+      - name: Set up pinned Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+        env:
+          PUB_CACHE: ${{ runner.temp }}/private-pub
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: false
+          pub-cache: false
+
+      - name: Prepare Android SDK and isolated emulator
+        run: |
+          set -euo pipefail
+          umask 077
+          set +e
+          (
+            set -e
+            [[ -n "${ANDROID_HOME:-}" && -d "${JAVA_HOME_17_X64:-}" && -c /dev/kvm ]]
+            export JAVA_HOME="$JAVA_HOME_17_X64"
+            export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$PATH"
+            java -version 2>&1 | grep -q 'version "17\.'
+            image='system-images;android-35;google_apis;x86_64'
+            umask 022
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+            sdkmanager --install 'platform-tools' 'emulator' 'platforms;android-35' "$image"
+            sudo groupadd -f kvm
+            sudo chgrp kvm /dev/kvm
+            sudo chmod g+rw /dev/kvm
+            sudo useradd --create-home --shell /usr/sbin/nologin --groups kvm android-audit
+            emulator_uid=$(id -u android-audit)
+            sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$emulator_uid" -j REJECT
+            sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$emulator_uid" -j REJECT
+            for firewall in iptables ip6tables; do
+              for protocol in udp tcp; do
+                sudo "$firewall" -I OUTPUT 1 -o lo -p "$protocol" --dport 53 \
+                  -m owner --uid-owner "$emulator_uid" -j REJECT
+              done
+            done
+
+            run_as_emulator=(sudo -u android-audit -H /usr/bin/env
+              "ANDROID_HOME=$ANDROID_HOME" "JAVA_HOME=$JAVA_HOME" "PATH=$PATH")
+            export HOME="$RUNNER_TEMP/android-audit-adb"
+            install -d -m 700 "$HOME/.android"
+            adb keygen "$HOME/.android/adbkey"
+            adb start-server
+            sudo install -d -m 700 -o android-audit -g android-audit /home/android-audit/.android
+            sudo install -m 600 -o android-audit -g android-audit "$HOME/.android/adbkey.pub" /home/android-audit/.android/adbkey.pub
+            cd /home
+            printf 'no\n' | "${run_as_emulator[@]}" avdmanager create avd --name audit --package "$image"
+            "${run_as_emulator[@]}" emulator -avd audit -port 5554 -no-window -no-audio \
+              -gpu swiftshader_indirect -no-snapshot -no-boot-anim -accel on &
+            timeout 240 adb -s emulator-5554 wait-for-device
+            timeout 240 bash -c 'until [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+            for firewall in iptables ip6tables; do
+              sudo "$firewall" -I OUTPUT 1 -o lo -m owner --uid-owner "$emulator_uid" \
+                -m conntrack ! --ctstate ESTABLISHED,RELATED -j REJECT
+            done
+            sudo -u android-audit python3 - <<'PYCODE'
+          import socket
+          for host, port in (("127.0.0.1", 5037), ("::1", 5037), ("1.1.1.1", 443), ("2606:4700:4700::1111", 443)):
+              try:
+                  with socket.create_connection((host, port), timeout=3):
+                      raise SystemExit(1)
+              except OSError:
+                  pass
+          PYCODE
+            adb -s emulator-5554 shell true
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Android SDK and emulator exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Prebuild public Flutter shell
+        run: |
+          set -euo pipefail
+          umask 077
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export PUB_CACHE="$RUNNER_TEMP/android-audit-public-pub"
+          export GRADLE_USER_HOME="$RUNNER_TEMP/android-audit-public-gradle"
+          export FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
+          shell="$RUNNER_TEMP/android_audit_shell"
+          set +e
+          (
+            set -e
+            flutter --no-version-check create --platforms=android --org com.tryfun.ci --no-pub "$shell"
+            cd "$shell"
+            cat > pubspec.yaml <<'YAML'
+          name: android_audit_shell
+          publish_to: none
+          version: 1.0.0+1
+          environment:
+            sdk: ^3.9.0
+          dependencies:
+            flutter:
+              sdk: flutter
+          flutter:
+            uses-material-design: true
+          YAML
+            flutter --no-version-check pub get
+            flutter --no-version-check build apk --debug --no-pub --target-platform android-x64
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Public Android shell build exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Fetch exact private revision and pinned dependencies
+        env:
+          SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
+          SHA: ${{ inputs.source_sha }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$TOKEN" ]]
+          mkdir "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          set +e
+          (
+            set -e
+            git init -q
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
+            GIT_CONFIG_COUNT=4 \
+              GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
+              GIT_CONFIG_KEY_1=http.extraHeader GIT_CONFIG_VALUE_1="Authorization: Basic $auth" \
+              GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=never \
+              GIT_CONFIG_KEY_3=protocol.ext.allow GIT_CONFIG_VALUE_3=never \
+              git fetch -q --depth=1 --no-tags "https://github.com/$SOURCE.git" "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+            GH_TOKEN="$TOKEN" gh release download mobile-online-deps-3289 --repo "$SOURCE" \
+              -p pinned.tar.gz -D "$RUNNER_TEMP"
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Private checkout and download exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Verify and stage pinned dependencies
+        env:
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/source"
+          set +e
+          (
+            set -e
+            digest=$(cut -d' ' -f1 tools/online/deps.sha256)
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$(sha256sum "$RUNNER_TEMP/pinned.tar.gz" | cut -d' ' -f1)" == "$digest" ]]
+            mkdir .online-deps
+            tar -xzf "$RUNNER_TEMP/pinned.tar.gz" -C .online-deps
+            cp "$APP_PATH/pubspec.release.yaml" "$APP_PATH/pubspec.yaml"
+            cp "$APP_PATH/pubspec.release.lock" "$APP_PATH/pubspec.lock"
+            cp tools/online/overrides.yaml "$APP_PATH/pubspec_overrides.yaml"
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Private dependency staging exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Resolve packages and compile the private Android APK offline
+        env:
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/source"
+          sdk=$(dirname "$(dirname "$(realpath "$(command -v flutter)")")")
+          mkdir "$RUNNER_TEMP/android-audit-home"
+          clean_env=(
+            /usr/bin/env -i
+            "PATH=$sdk/bin:$JAVA_HOME_17_X64/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:/usr/local/bin:/usr/bin:/bin"
+            "HOME=$RUNNER_TEMP/android-audit-home"
+            "JAVA_HOME=$JAVA_HOME_17_X64"
+            "ANDROID_HOME=$ANDROID_HOME"
+            "ANDROID_AUDIT_SHELL=$RUNNER_TEMP/android_audit_shell"
+            "ANDROID_AUDIT_APK=$RUNNER_TEMP/android-audit.apk"
+            "TMPDIR=$RUNNER_TEMP/"
+            LANG=en_US.UTF-8
+            "PUB_CACHE=$RUNNER_TEMP/private-pub"
+            "APP_PATH=$APP_PATH"
+            CI=true GIT_TERMINAL_PROMPT=0
+            FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
+          )
+          status=0
+          (
+            cd "$APP_PATH" &&
+            "${clean_env[@]}" flutter --no-version-check pub get --no-example
+          ) >/dev/null 2>&1 || status=$?
+          printf 'Private package resolution exit: %d\n' "$status"
+          [[ "$status" == 0 ]] || exit "$status"
+          output="$RUNNER_TEMP/android-audit-output"
+          mkdir -m 700 "$output"
+          source="$RUNNER_TEMP/source"
+          shell="$RUNNER_TEMP/android_audit_shell"
+          base_apk="$shell/build/app/outputs/flutter-apk/app-debug.apk"
+          build_tools=$(realpath "$ANDROID_HOME/build-tools")
+          java=$(realpath "$JAVA_HOME_17_X64")
+          sandbox_mounts=(
+            --ro-bind /usr/bin /usr/bin
+            --ro-bind /usr/lib /usr/lib
+            --symlink usr/bin /bin
+            --symlink usr/lib /lib
+            --symlink usr/lib64 /lib64
+            --ro-bind-try /usr/lib64 /usr/lib64
+            --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache
+            --ro-bind "$source" "$source"
+            --ro-bind "$RUNNER_TEMP/private-pub" "$RUNNER_TEMP/private-pub"
+            --ro-bind "$base_apk" "$base_apk"
+            --ro-bind "$sdk" "$sdk"
+            --ro-bind "$java" "$java"
+            --ro-bind "$build_tools" /android-sdk/build-tools
+            --bind "$output" /out
+          )
+          if [[ -e /usr/bin/adb ]]; then
+            sandbox_mounts+=(--ro-bind /dev/null /usr/bin/adb)
+          fi
+          sudo --non-interactive /usr/bin/bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts \
+            --unshare-cgroup-try --die-with-parent --new-session \
+            --cap-add CAP_SETUID --cap-add CAP_SETGID --proc /proc --dev /dev --tmpfs /tmp \
+            "${sandbox_mounts[@]}" --remount-ro / --chdir "$source" -- \
+            /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
+            /usr/bin/env -i "PATH=$sdk/bin:$java/bin:/usr/bin:/bin" "JAVA_HOME=$java" \
+            ANDROID_HOME=/android-sdk HOME=/tmp TMPDIR=/tmp \
+            "ANDROID_AUDIT_SHELL=$shell" ANDROID_AUDIT_APK=/out/android-audit.apk \
+            /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
+          printf 'Private Android APK build exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Install APK and read Android runtime status
+        run: |
+          set -euo pipefail
+          umask 077
+          export HOME="$RUNNER_TEMP/android-audit-adb"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          serial=emulator-5554
+          app_id=com.tryfun.ci.android_audit_shell
+          status=0
+          (
+            apk="$RUNNER_TEMP/android-audit-output/android-audit.apk"
+            [[ -f "$apk" && ! -L "$apk" && -s "$apk" ]] || exit 20
+            "$adb" -s "$serial" install "$apk" || exit 21
+            "$adb" -s "$serial" shell am start -W -n "$app_id/.MainActivity" >"$RUNNER_TEMP/android-audit-launch" || exit 22
+            grep -q '^Status: ok' "$RUNNER_TEMP/android-audit-launch" || exit 22
+            for ((attempt=0; attempt<60; attempt++)); do
+              pid=$("$adb" -s "$serial" shell pidof -s "$app_id" | tr -d '\r') || true
+              if [[ "$pid" =~ ^[0-9]+$ ]]; then
+                "$adb" -s "$serial" logcat -d --pid="$pid" -v raw 'flutter:I' '*:S' >"$RUNNER_TEMP/android-audit-runtime" || exit 34
+                runtime_status=$(sed -nE 's/^DLC_ANDROID_AUDIT:(0|4[0-9]|5[0-3])$/\1/p' "$RUNNER_TEMP/android-audit-runtime" | tail -n 1)
+                case "$runtime_status" in
+                  0) exit 0 ;;
+                  4[0-9]|5[0-3]) exit "$runtime_status" ;;
+                esac
+              fi
+              sleep 1
+            done
+            exit 24
+          ) >/dev/null 2>&1 || status=$?
+          printf 'Android simulator runtime exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Clean emulator and private files
+        if: always()
+        run: |
+          export HOME="$RUNNER_TEMP/android-audit-adb"
+          "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 uninstall com.tryfun.ci.android_audit_shell >/dev/null 2>&1 || true
+          "$ANDROID_HOME/platform-tools/adb" kill-server >/dev/null 2>&1 || true
+          sudo pkill -u android-audit >/dev/null 2>&1 || true
+          sudo userdel --remove android-audit >/dev/null 2>&1 || true
+          rm -rf -- "$RUNNER_TEMP/android-audit-home" "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" \
+            "$RUNNER_TEMP/pinned.tar.gz" "$RUNNER_TEMP/android-audit-output" "$RUNNER_TEMP/android_audit_shell" \
+            "$RUNNER_TEMP/android-audit-adb" "$RUNNER_TEMP/android-audit-launch" "$RUNNER_TEMP/android-audit-runtime" \
+            "$RUNNER_TEMP/android-audit-public-pub" "$RUNNER_TEMP/android-audit-public-gradle" >/dev/null 2>&1
