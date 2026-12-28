@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, wgpu, wgpu-web]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, scene-android, wgpu, wgpu-web]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -27,6 +27,11 @@ on:
         description: Use the original fixed camera and representative frame as a gallery control
         type: boolean
         default: false
+      camera_policy:
+        description: Automatic camera policy for pilot and full captures
+        type: choice
+        options: [auto, no-anatomy, no-expansion, legacy]
+        default: auto
       scene_macos_26:
         description: Run the isolated Flutter Scene simulator on the hosted macOS 26 image
         type: boolean
@@ -36,7 +41,7 @@ jobs:
   capture:
     if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
     runs-on: ${{ inputs.mode == 'scene' && (inputs.scene_macos_26 && 'macos-26' || 'macos-15') || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.mode == 'scene' && 30 || 120 }}
+    timeout-minutes: ${{ inputs.mode == 'scene' && 30 || inputs.mode == 'scene-android' && 40 || 120 }}
     permissions:
       contents: read
       actions: read
@@ -132,7 +137,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/arena-input.zip"
           ) >/dev/null 2>&1
       - name: Prepare media tools and pinned PNG codec
-        if: inputs.mode != 'scene'
+        if: inputs.mode != 'scene' && inputs.mode != 'scene-android'
         env:
           MODE: ${{ inputs.mode }}
         run: |
@@ -295,8 +300,24 @@ jobs:
             exit "$status"
           fi
           [[ -s "$ARENA_RETAINED_WEB_METRICS" ]]
+      - name: Prepare KVM and tools for the isolated Android Scene probe
+        if: inputs.mode == 'scene-android'
+        run: |
+          set -euo pipefail
+          if ! [[ -c /dev/kvm ]] || ! sudo chmod 666 /dev/kvm >/dev/null 2>&1 ||
+            ! [[ -r /dev/kvm && -w /dev/kvm ]] ||
+            ! (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg unzip) >/dev/null 2>&1; then
+            echo 'Flutter Scene Android check failed (53)'
+            exit 53
+          fi
+      - name: Set up JDK 17 for the isolated Android Scene probe
+        if: inputs.mode == 'scene-android'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Set up Flutter for the isolated Scene probe
-        if: inputs.mode == 'scene'
+        if: inputs.mode == 'scene' || inputs.mode == 'scene-android'
         uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
         with:
           flutter-version: '3.50.3'
@@ -316,11 +337,31 @@ jobs:
             printf 'Flutter Scene simulator check failed (%s)\n' "$status"
             exit "$status"
           fi
+      - name: Verify the original GLB in an isolated Flutter Scene Android emulator
+        if: inputs.mode == 'scene-android'
+        timeout-minutes: 32
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          status=0
+          (
+            export TMPDIR="$RUNNER_TEMP/arena-scene-android"
+            mkdir "$TMPDIR" &&
+              cd "$RUNNER_TEMP/arena-source" &&
+              bash scripts/arena-scene-probe/run-android.sh
+          ) >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 101 || status > 180)); then status=53; fi
+            printf 'Flutter Scene Android check failed (%s)\n' "$status"
+            exit "$status"
+          fi
       - name: Capture action screenshots and silent video
         if: inputs.mode == 'pilot' || inputs.mode == 'full'
         env:
           MODE: ${{ inputs.mode }}
           FIXED_CAMERA: ${{ inputs.fixed_camera }}
+          CAMERA_POLICY: ${{ inputs.camera_policy }}
         run: |
           set -euo pipefail
           umask 077
@@ -329,7 +370,17 @@ jobs:
           cd "$RUNNER_TEMP/arena-source"
           args=()
           if [[ "$MODE" == pilot ]]; then args+=(--pilot); fi
-          if [[ "$FIXED_CAMERA" == true ]]; then args+=(--fixed-camera); fi
+          if [[ "$FIXED_CAMERA" == true ]]; then
+            args+=(--fixed-camera)
+          else
+            case "$CAMERA_POLICY" in
+              auto) ;;
+              no-anatomy) args+=(--no-anatomy) ;;
+              no-expansion) args+=(--no-camera-expansion) ;;
+              legacy) args+=(--no-anatomy --no-camera-expansion) ;;
+              *) echo 'Arena action capture failed (47)'; exit 47 ;;
+            esac
+          fi
           status=0
           node games/arena/scripts/capture-action-gallery.mjs --out "$RUNNER_TEMP/arena-gallery" "${args[@]}" >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
@@ -382,7 +433,7 @@ jobs:
           set -euo pipefail
           trap 'echo "Runner-local cleanup failed (50)"; exit 50' ERR
           (
-            paths=("$RUNNER_TEMP"/arena-{source,input,input.zip,gallery,review,pngjs,browsers,host})
+            paths=("$RUNNER_TEMP"/arena-{source,input,input.zip,gallery,review,pngjs,browsers,host,scene-android})
             for path in "${paths[@]}"; do
               if [[ -d "$path" && ! -L "$path" ]]; then
                 # Fix directory modes in pre-order before visiting their children.
