@@ -105,14 +105,27 @@ jobs:
             (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg imagemagick zip) >/dev/null 2>&1 ||
               { echo 'Media tools installation failed (44)'; exit 44; }
           fi
-          trap 'echo "Pinned PNG encoder installation failed (45)"; exit 45' ERR
+          png="$RUNNER_TEMP/arena-pngjs"
+          archive="$png/pngjs.tgz"
+          if ! mkdir "$png" || ! curl -fsSL --retry 2 --max-time 90 \
+            https://registry.npmjs.org/pngjs/-/pngjs-7.0.0.tgz -o "$archive" >/dev/null 2>&1; then
+            echo 'Pinned PNG package download failed (45)'
+            exit 45
+          fi
+          if ! printf '%s  %s\n' 'c4b71873d48a692dd5eeb1dcb62185c7aafe40f2180c7cc7f30ec71e89a080be' "$archive" |
+            sha256sum --check --status; then
+            echo 'Pinned PNG package digest mismatch (46)'
+            exit 46
+          fi
+          trap 'echo "Pinned PNG package extraction failed (49)"; exit 49' ERR
           (
-            mkdir "$RUNNER_TEMP/arena-pngjs"
-            cd "$RUNNER_TEMP/arena-pngjs"
-            curl -fsSL --retry 2 --max-time 90 https://registry.npmjs.org/pngjs/-/pngjs-7.0.0.tgz -o pngjs.tgz
-            printf '%s\n' 'c4b71873d48a692dd5eeb1dcb62185c7aafe40f2180c7cc7f30ec71e89a080be  pngjs.tgz' | sha256sum -c -
-            tar --extract --gzip --file pngjs.tgz --no-same-owner --no-same-permissions
-            rm pngjs.tgz
+            # pngjs records mode 0666 on directories. Select regular files only
+            # so tar creates parent directories with traversable permissions.
+            tar -tzf "$archive" | sed -nE '/^package\/(package\.json|LICENSE|lib\/[a-z0-9-]+\.js)$/p' > "$png/members"
+            grep -Fxq 'package/lib/png.js' "$png/members"
+            grep -Fxq 'package/package.json' "$png/members"
+            tar -xzf "$archive" -C "$png" --no-same-owner --no-same-permissions --verbatim-files-from -T "$png/members"
+            rm -- "$archive" "$png/members"
           ) >/dev/null 2>&1
       - name: Import approved assets
         if: inputs.mode == 'full'
@@ -180,5 +193,15 @@ jobs:
       - name: Remove runner-local source, assets and media
         if: always()
         run: |
-          rm -rf -- "$RUNNER_TEMP/arena-source" "$RUNNER_TEMP/arena-input" "$RUNNER_TEMP/arena-input.zip" \
-            "$RUNNER_TEMP/arena-gallery" "$RUNNER_TEMP/arena-review" "$RUNNER_TEMP/arena-pngjs" >/dev/null 2>&1
+          set -euo pipefail
+          trap 'echo "Runner-local cleanup failed (50)"; exit 50' ERR
+          (
+            paths=("$RUNNER_TEMP"/arena-{source,input,input.zip,gallery,review,pngjs})
+            for path in "${paths[@]}"; do
+              if [[ -d "$path" && ! -L "$path" ]]; then
+                # Fix directory modes in pre-order before visiting their children.
+                find -P "$path" -type d -exec chmod u+rwx -- {} \;
+              fi
+            done
+            rm -rf -- "${paths[@]}"
+          ) >/dev/null 2>&1

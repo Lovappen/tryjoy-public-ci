@@ -158,8 +158,26 @@ jobs:
             "$root/playwright/node_modules/.bin/playwright" install --with-deps chromium) >/dev/null 2>&1 ||
             { echo 'Chromium setup failed (59)'; exit 59; }
           cd "$root/dashboard"
-          node scripts/smoke-arena-gallery.mjs "$root/site" "$root/playwright/node_modules/playwright/index.mjs" >/dev/null 2>&1 ||
-            { echo 'Dashboard gallery browser check failed (60)'; exit 60; }
+          smoke=(node scripts/smoke-arena-gallery.mjs "$root/site" "$root/playwright/node_modules/playwright/index.mjs")
+          status=0
+          "${smoke[@]}" >/dev/null 2>&1 || status=$?
+          if ((status == 87)); then
+            # Download the pinned browser only when bundled Chromium has no AVC decoder.
+            archive="$root/chrome-linux64.zip"
+            if ! (curl -fsSL --retry 2 --max-time 150 --max-filesize 314572800 \
+              https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-linux64.zip -o "$archive" &&
+              unzip -q "$archive" -d "$root") >/dev/null 2>&1; then
+              echo 'Chrome for Testing fallback setup failed (88)'
+              exit 88
+            fi
+            status=0
+            ARENA_CHROME_EXECUTABLE="$root/chrome-linux64/chrome" "${smoke[@]}" >/dev/null 2>&1 || status=$?
+          fi
+          if ((status != 0)); then
+            [[ "$status" =~ ^8[1-7]$ ]] || status=60
+            printf 'Dashboard gallery browser check failed (%s)\n' "$status"
+            exit "$status"
+          fi
       - name: Remove the runner-local validation copy
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/arena-gallery-check" >/dev/null 2>&1
