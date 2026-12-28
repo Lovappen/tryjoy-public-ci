@@ -22,6 +22,11 @@ on:
         required: false
         default: false
         type: boolean
+      include_assets:
+        description: Import the approved full Arena asset snapshot for Linux or Android
+        required: false
+        default: false
+        type: boolean
       pocket_sdk_version:
         description: Pocket Flutter open SDK version (e.g. 0.1.52)
         required: false
@@ -61,6 +66,9 @@ jobs:
         env:
           SHA: ${{ inputs.source_sha }}
           PLATFORMS: ${{ inputs.platforms }}
+          INCLUDE_ASSETS: ${{ inputs.include_assets }}
+          SAVE_SCREENSHOTS: ${{ inputs.save_screenshots }}
+          SAVE_DIAGNOSTIC: ${{ inputs.save_diagnostic }}
           POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
           POCKET_FLUTTER_SHA256: ${{ inputs.pocket_sdk_sha256 }}
           DEBUG: ${{ runner.debug }}
@@ -69,7 +77,10 @@ jobs:
           umask 077
           [[ -z "$DEBUG" && "$SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$POCKET_SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$POCKET_FLUTTER_SHA256" =~ ^[a-f0-9]{64}$ ]]
-          matrix_json="$(python3 - "$PLATFORMS" <<'PY'
+          if [[ "$INCLUDE_ASSETS" == true ]]; then
+            [[ "$SAVE_SCREENSHOTS" != true && "$SAVE_DIAGNOSTIC" != true ]] || exit 44
+          fi
+          matrix_json="$(python3 - "$PLATFORMS" "$INCLUDE_ASSETS" <<'PY'
           import json, sys
 
           raw = (sys.argv[1] or "web,ios,macos,android,windows,linux").strip().lower()
@@ -99,6 +110,8 @@ jobs:
                   name, runner_override = token.split("@", 1)
               if name not in catalog:
                   sys.exit(1)
+              if sys.argv[2] == "true" and name not in ("linux", "android"):
+                  sys.exit(1)
               entry = dict(catalog[name])
               if runner_override is not None:
                   overrides = {
@@ -110,6 +123,8 @@ jobs:
                   if runner_override not in overrides.get(name, ()):
                       sys.exit(1)
                   entry["runner"] = runner_override
+              if sys.argv[2] == "true" and entry["runner"] != "ubuntu-24.04":
+                  sys.exit(1)
               selected[name] = entry
 
           include = [selected[p] for p in order if p in selected]
@@ -179,6 +194,7 @@ jobs:
           REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
           TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           SHA: ${{ inputs.source_sha }}
+          INCLUDE_ASSETS: ${{ inputs.include_assets }}
           DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
@@ -193,6 +209,18 @@ jobs:
           mkdir -p "$src_dir"
           cd "$src_dir"
           (
+            if [[ "$INCLUDE_ASSETS" == true ]]; then
+              [[ "$REPO" == Lovappen/PocketFun ]]
+              [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
+              status="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/compare/$SHA...main" --jq '.status')"
+              if [[ "$status" != ahead && "$status" != identical ]]; then
+                retained="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-retained" --jq '.object.sha' 2>/dev/null || true)"
+                footwear="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/fix/arena-footwear-integrity" --jq '.object.sha' 2>/dev/null || true)"
+                [[ "$SHA" == "$retained" || "$SHA" == "$footwear" ]]
+                signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
+                [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
+              fi
+            fi
             git init -q
             auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')"
             git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
@@ -202,6 +230,44 @@ jobs:
             git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
             rm -rf .git
           ) >/dev/null 2>&1
+
+      - name: Import approved full Arena snapshot
+        id: import_assets
+        if: inputs.include_assets && steps.fetch_source.outcome == 'success'
+        env:
+          REPO: ${{ secrets.GUEST_ASSET_REPOSITORY }}
+          SHA: ${{ secrets.GUEST_ASSET_SHA }}
+          PATHS: ${{ secrets.GUEST_ASSET_PATHS }}
+          ASSET: ${{ secrets.GUEST_ASSET_ID }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          [[ "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$ASSET" =~ ^[0-9]+$ && -n "$PATHS" && -n "$GH_TOKEN" ]] || exit 45
+          input="$(mktemp -d "$RUNNER_TEMP/arena-full-input.XXXXXX")"
+          trap 'rm -rf -- "$input"' EXIT
+          mkdir "$input/source"
+          (
+            cd "$input/source" &&
+            git init -q &&
+            git remote add origin "https://github.com/$REPO.git" &&
+            printf '%s\n' "$PATHS" | git sparse-checkout set --stdin &&
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')" &&
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" &&
+            git fetch -q --depth=1 --filter=blob:none --no-tags origin "$SHA" &&
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]] &&
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD &&
+            rm -rf .git &&
+            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$input/snapshot.zip"
+          ) >/dev/null 2>&1 || exit 46
+          unset GH_TOKEN REPO SHA PATHS ASSET
+          cd "$RUNNER_TEMP/arena-source"
+          export GUEST_ASSET_ROOT="$input/source" ARENA_LEGACY_LFS_ZIP="$input/snapshot.zip"
+          npm run check:assets >/dev/null 2>&1 || exit 47
+          for rig in luna kitsune lilith nako queena stella; do
+            [[ -s "games/arena/assets/${rig}_skin.glb" ]] || exit 48
+          done
 
       - name: Provide Chinese fonts for Chromium screenshots
         if: runner.os == 'Linux' && matrix.platform == 'web'
@@ -243,7 +309,10 @@ jobs:
 
       - name: Build native Guest packages
         id: build_native
-        if: matrix.platform != 'web' && !cancelled() && steps.fetch_source.outcome == 'success'
+        if: >-
+          matrix.platform != 'web' && !cancelled() &&
+          steps.fetch_source.outcome == 'success' &&
+          (!inputs.include_assets || steps.import_assets.outcome == 'success')
         run: |
           set -euo pipefail
           umask 077
@@ -358,6 +427,7 @@ jobs:
 
       - name: Store approved screenshots and metrics in private draft
         if: >-
+          !inputs.include_assets &&
           inputs.save_screenshots &&
           (success() || failure()) &&
           !cancelled() &&
