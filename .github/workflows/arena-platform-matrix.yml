@@ -313,6 +313,8 @@ jobs:
           matrix.platform != 'web' && !cancelled() &&
           steps.fetch_source.outcome == 'success' &&
           (!inputs.include_assets || steps.import_assets.outcome == 'success')
+        env:
+          POCKET_ARENA_MATRIX_REPORT_PROBE: '1'
         run: |
           set -euo pipefail
           umask 077
@@ -685,6 +687,22 @@ jobs:
               fi
             fi
           ) >/dev/null 2>&1
+
+      - name: Enforce native Arena probe result
+        if: always() && !cancelled() && matrix.platform != 'web' && steps.build_native.outcome == 'success'
+        run: |
+          set -euo pipefail
+          stage_root="$RUNNER_TEMP"
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            stage_root="$(cygpath -u "$stage_root")"
+          fi
+          file="$stage_root/arena-native-probe-status"
+          if [[ ! -e "$file" && ! -L "$file" ]]; then exit 0; fi
+          [[ -f "$file" && ! -L "$file" && "$(wc -c < "$file")" -eq 4 ]] || exit 127
+          IFS= read -r status < "$file"
+          [[ "$status" =~ ^(127|13[1-9]|1[4-9][0-9]|2[0-2][0-9])$ ]] || exit 127
+          printf 'Native Arena probe failed (%s)\n' "$status"
+          exit "$status"
 
       - name: Clean workspace
         if: always()
