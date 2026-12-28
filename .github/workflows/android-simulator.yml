@@ -256,26 +256,54 @@ jobs:
           if [[ -e /usr/bin/adb ]]; then
             sandbox_mounts+=(--ro-bind /dev/null /usr/bin/adb)
           fi
-          # Make root-created mount parents traversable after dropping privileges.
+          # Create only synthetic ancestors before inserting any host bind mounts.
+          mount_parents=(--chmod 0755 /)
+          declare -A prepared_parent=([/]=1)
+          prepare_parent() {
+            local parent
+            parent=$(dirname "$1")
+            [[ -z "${prepared_parent[$parent]+set}" ]] || return 0
+            prepare_parent "$parent"
+            mount_parents+=(--perms 0755 --dir "$parent" --chmod 0755 "$parent")
+            prepared_parent[$parent]=1
+          }
+          for target in /usr/bin /usr/lib /lib64/ld-linux-x86-64.so.2 /etc/passwd \
+            "$source" "$RUNNER_TEMP/private-pub" "$base_apk" "$sdk" "$java" /android-sdk/build-tools; do
+            prepare_parent "$target"
+          done
           umask 022
-          sandbox=(sudo --non-interactive /usr/bin/bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts \
-            --unshare-cgroup-try --die-with-parent --new-session \
-            --cap-add CAP_SETUID --cap-add CAP_SETGID --proc /proc --dev /dev --perms 1777 --tmpfs /tmp \
-            "${sandbox_mounts[@]}" --remount-ro / --chdir "$source" -- \
-            /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
-            /usr/bin/env -i "PATH=$sdk/bin:$java/bin:/usr/bin:/bin" "JAVA_HOME=$java" \
+          bwrap_args=(--unshare-net --unshare-pid --unshare-ipc --unshare-uts \
+            --unshare-cgroup-try --die-with-parent --new-session --proc /proc --dev /dev --perms 1777 --tmpfs /tmp \
+            "${mount_parents[@]}" "${sandbox_mounts[@]}" --remount-ro / --chdir "$source" --)
+          isolated_env=(/usr/bin/env -i "PATH=$sdk/bin:$java/bin:/usr/bin:/bin" "JAVA_HOME=$java" \
             ANDROID_HOME=/android-sdk HOME=/tmp TMPDIR=/tmp \
             "ANDROID_AUDIT_SHELL=$shell" ANDROID_AUDIT_APK=/out/android-audit.apk)
-          # The preflight executes only fixed system commands. Never print private tool output.
-          "${sandbox[@]}" /bin/bash -c 'test -x /usr/bin/python3 && test -w /tmp && test -w /out' >/dev/null 2>"$output/preflight" || status=$?
-          printf 'Android sandbox startup exit: %d\n' "$status"
+          privileged=(sudo --non-interactive /usr/bin/bwrap --cap-add CAP_SETUID --cap-add CAP_SETGID \
+            "${bwrap_args[@]}" /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
+            "${isolated_env[@]}")
+          unprivileged=(/usr/bin/bwrap --unshare-user --disable-userns "${bwrap_args[@]}" \
+            /usr/bin/setpriv --no-new-privs "${isolated_env[@]}")
+          # Fixed, read-only probes. Do not expose private process output.
+          preflight='
+            test -x /usr/bin/python3 || exit 60
+            /usr/bin/python3 -c "import sys" || exit 61
+            test -w /tmp || exit 62
+            test -w /out || exit 63
+            test -r tools/ci/android_audit_simulator.sh || exit 64
+            test -x "$JAVA_HOME/bin/keytool" || exit 65
+            test -r "$ANDROID_AUDIT_SHELL/build/app/outputs/flutter-apk/app-debug.apk" || exit 66
+          '
+          sandbox=("${privileged[@]}")
+          status=0
+          "${sandbox[@]}" /bin/bash -c "$preflight" >/dev/null 2>&1 || status=$?
+          printf 'Android privileged sandbox preflight exit: %d\n' "$status"
           if [[ "$status" != 0 ]]; then
-            for diagnostic in 'shared libraries' 'Permission denied' 'No such file' 'Operation not permitted' 'setpriv:' 'bwrap:'; do
-              if grep -Fq "$diagnostic" "$output/preflight"; then echo "Sandbox diagnostic $diagnostic"; fi
-            done
-            exit "$status"
+            sandbox=("${unprivileged[@]}")
+            status=0
+            "${sandbox[@]}" /bin/bash -c "$preflight" >/dev/null 2>&1 || status=$?
+            printf 'Android runner sandbox preflight exit: %d\n' "$status"
+            [[ "$status" == 0 ]] || exit "$status"
           fi
-          rm -f "$output/preflight"
           "${sandbox[@]}" /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
           umask 077
           printf 'Private Android APK build exit: %d\n' "$status"
