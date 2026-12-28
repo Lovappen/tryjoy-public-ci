@@ -1,0 +1,184 @@
+name: Arena action gallery
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Reviewed PocketFun source commit (40 characters)
+        required: true
+        type: string
+      mode:
+        description: Pilot Luna captures or the complete gallery
+        type: choice
+        options: [pilot, full]
+        default: pilot
+      allow_reviewed_footwear_head:
+        description: Confirm review of the current signed Arena footwear branch head
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  capture:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out public capture workflow support
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Set up Node.js 24
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Fetch reviewed private source
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SHA: ${{ inputs.source_sha }}
+          DEBUG: ${{ runner.debug }}
+          ALLOW_FOOTWEAR_HEAD: ${{ inputs.allow_reviewed_footwear_head }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'echo "Private source fetch failed (41)"; exit 41' ERR
+          (
+            [[ -z "$DEBUG" && "$REPO" == Lovappen/PocketFun && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$GH_TOKEN" ]]
+            [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
+            status="$(gh api "repos/$REPO/compare/$SHA...main" --jq '.status')"
+            if [[ "$status" != ahead && "$status" != identical ]]; then
+              [[ "$ALLOW_FOOTWEAR_HEAD" == true ]]
+              branch_sha="$(gh api "repos/$REPO/git/ref/heads/fix/arena-footwear-integrity" --jq '.object.sha')"
+              [[ "$branch_sha" == "$SHA" ]]
+              signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
+              [[ "$(gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
+            fi
+            mkdir "$RUNNER_TEMP/arena-source"
+            cd "$RUNNER_TEMP/arena-source"
+            git init -q
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+          ) >/dev/null 2>&1
+      - name: Fetch approved full asset snapshot
+        if: inputs.mode == 'full'
+        env:
+          REPO: ${{ secrets.GUEST_ASSET_REPOSITORY }}
+          SHA: ${{ secrets.GUEST_ASSET_SHA }}
+          PATHS: ${{ secrets.GUEST_ASSET_PATHS }}
+          ASSET: ${{ secrets.GUEST_ASSET_ID }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'echo "Approved asset fetch failed (42)"; exit 42' ERR
+          (
+            [[ "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$ASSET" =~ ^[0-9]+$ && -n "$PATHS" ]]
+            mkdir "$RUNNER_TEMP/arena-input"
+            cd "$RUNNER_TEMP/arena-input"
+            git init -q
+            git remote add origin "https://github.com/$REPO.git"
+            printf '%s\n' "$PATHS" | git sparse-checkout set --stdin
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+            git fetch -q --depth=1 --filter=blob:none --no-tags origin "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+            gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/arena-input.zip"
+          ) >/dev/null 2>&1
+      - name: Prepare media tools and pinned PNG encoder
+        run: |
+          set -euo pipefail
+          umask 077
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! command -v zip >/dev/null ||
+            ! command -v convert >/dev/null; then
+            (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg imagemagick zip) >/dev/null 2>&1 ||
+              { echo 'Media tools installation failed (44)'; exit 44; }
+          fi
+          trap 'echo "Pinned PNG encoder installation failed (45)"; exit 45' ERR
+          (
+            mkdir "$RUNNER_TEMP/arena-pngjs"
+            cd "$RUNNER_TEMP/arena-pngjs"
+            curl -fsSL --retry 2 --max-time 90 https://registry.npmjs.org/pngjs/-/pngjs-7.0.0.tgz -o pngjs.tgz
+            printf '%s\n' 'c4b71873d48a692dd5eeb1dcb62185c7aafe40f2180c7cc7f30ec71e89a080be  pngjs.tgz' | sha256sum -c -
+            tar --extract --gzip --file pngjs.tgz --no-same-owner --no-same-permissions
+            rm pngjs.tgz
+          ) >/dev/null 2>&1
+      - name: Import approved assets
+        if: inputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          export GUEST_ASSET_ROOT="$RUNNER_TEMP/arena-input" ARENA_LEGACY_LFS_ZIP="$RUNNER_TEMP/arena-input.zip"
+          cd "$RUNNER_TEMP/arena-source"
+          npm run check:assets >/dev/null 2>&1 || { echo 'Approved asset import failed (43)'; exit 43; }
+      - name: Capture action screenshots and silent video
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
+          cd "$RUNNER_TEMP/arena-source"
+          args=()
+          if [[ "$MODE" == pilot ]]; then args+=(--pilot); fi
+          status=0
+          node games/arena/scripts/capture-action-gallery.mjs --out "$RUNNER_TEMP/arena-gallery" "${args[@]}" >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            [[ "$status" =~ ^7[1-6]$ ]] || status=47
+            printf 'Arena action capture failed (%s)\n' "$status"
+            exit "$status"
+          fi
+      - name: Validate and pack final media only
+        env:
+          MODE: ${{ inputs.mode }}
+          SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full)$ ]]
+          mkdir "$RUNNER_TEMP/arena-review"
+          archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          status=0
+          node scripts/pack-arena-action-gallery.mjs "$MODE" "$RUNNER_TEMP/arena-gallery" "$archive" >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            [[ "$status" =~ ^6[1-6]$ ]] || status=60
+            printf 'Gallery media validation or packaging failed (%s)\n' "$status"
+            exit "$status"
+          fi
+      - name: Transfer final media to existing private review draft
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          DRAFT: ${{ secrets.GUEST_SCREENSHOT_DRAFT }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          trap 'echo "Private media transfer failed (48)"; exit 48' ERR
+          (
+            [[ "$REPO" == Lovappen/PocketFun && "$DRAFT" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full)$ ]]
+            [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
+            [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft and .tag_name == "arena-visual-review-20261223"')" == true ]]
+            archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+            [[ -f "$archive" && ! -L "$archive" ]]
+            curl --fail --silent --output /dev/null --retry 2 --max-time 300 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' \
+              --data-binary "@$archive" "https://uploads.github.com/repos/$REPO/releases/$DRAFT/assets?name=${archive##*/}"
+          ) >/dev/null 2>&1
+      - name: Remove runner-local source, assets and media
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/arena-source" "$RUNNER_TEMP/arena-input" "$RUNNER_TEMP/arena-input.zip" \
+            "$RUNNER_TEMP/arena-gallery" "$RUNNER_TEMP/arena-review" "$RUNNER_TEMP/arena-pngjs" >/dev/null 2>&1
