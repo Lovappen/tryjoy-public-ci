@@ -98,15 +98,16 @@ try {
   await openComparison("threejs");
   await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-threejs-web.mp4", true);
 
-  if (await right.locator('option[value="camera"]').count()) {
-    await openComparison("camera");
-    await checkPlayback("-luna-s4-0-threejs-web.mp4", "-luna-s4-0-threejs-s4-camera.mp4", true);
+  await openComparison("camera");
+  await checkPlayback("-luna-s4-0-threejs-web.mp4", "-luna-s4-0-threejs-s4-camera.mp4", true);
 
-    phase = 172;
-    await right.selectOption("scene");
-    await page.waitForURL(url);
-    await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-flutter-scene.mp4", true);
-  }
+  await openComparison("curves");
+  await checkPlayback("-luna-s4-0-threejs-web.mp4", "-luna-s4-0-threejs-source-curves.mp4", true);
+
+  phase = 172;
+  await right.selectOption("scene");
+  await page.waitForURL(url);
+  await checkPlayback("-luna-s4-0.mp4", "-luna-s4-0-flutter-scene.mp4", true);
 } catch {
   process.exitCode = phase;
 } finally {
