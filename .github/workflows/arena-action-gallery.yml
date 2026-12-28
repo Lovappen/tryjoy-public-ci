@@ -11,6 +11,10 @@ on:
         type: choice
         options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, wgpu, wgpu-web]
         default: pilot
+      linux_runtime:
+        description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
+        type: string
+        required: false
       allow_reviewed_footwear_head:
         description: Confirm review of the current signed Arena footwear branch head
         type: boolean
@@ -35,6 +39,7 @@ jobs:
     timeout-minutes: ${{ inputs.mode == 'scene' && 30 || 120 }}
     permissions:
       contents: read
+      actions: read
     defaults:
       run:
         shell: bash
@@ -43,6 +48,19 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Verify optional official Linux runtime artifact
+        if: inputs.linux_runtime != '' && (inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web')
+        env:
+          LINUX_RUNTIME: ${{ inputs.linux_runtime }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=0
+          timeout 120s python3 -I scripts/verify-pocket-linux-runtime.py >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 71 || status > 76)); then status=77; fi
+            printf 'Official Linux runtime verification failed (%s)\n' "$status"
+            exit "$status"
+          fi
       - name: Set up Node.js 24
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
@@ -205,17 +223,23 @@ jobs:
         if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web'
         env:
           MODE: ${{ inputs.mode }}
+          CUSTOM_RUNTIME: ${{ inputs.linux_runtime != '' }}
         run: |
           set -euo pipefail
           umask 077
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
           host="$RUNNER_TEMP/arena-host"
-          mkdir "$host"
           trap 'echo "Verified SDK host preparation failed (54)"; exit 54' ERR
+          if [[ "$CUSTOM_RUNTIME" == true ]]; then
+            [[ -f "$host/libpocket_flutter.so" ]]
+          else
+            mkdir "$host"
+          fi
           (
             cd "$host"
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers libvulkan1
+            if [[ "$CUSTOM_RUNTIME" == true ]]; then exit 0; fi
             name=pocket-flutter-open-sdk-0.1.52
             curl -fsSL --retry 2 --max-time 180 -o host.tar.gz \
               "https://github.com/PocketFlutter/pocket-releases/releases/download/flutter-sdk-v0.1.52/$name.tar.gz"
