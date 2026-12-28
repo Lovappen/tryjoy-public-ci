@@ -1,0 +1,125 @@
+name: Offline application stream handoff
+on:
+  workflow_dispatch:
+    inputs:
+      confirmed_digest:
+        description: Verified manifest digest from the bound transfer receipt
+        required: true
+        type: string
+permissions: {}
+env:
+  SOURCE_SHA: '1baf140120e07adbad002f0467d0213e0a8f6423'
+  SOURCE_TREE: '8b86815668dc6294f0ed2b6a03148198b193422a'
+  PREVIOUS_DIGEST: 'sha256:4c58946fae77c514fa5c89076ded500f36187f6d800f9f51981eca0a85bc9b92'
+  CANDIDATE_TAG: 'mission-rev90-61826a57856513696a7456da223e12c646eab0b2-52263056221'
+  CANDIDATE_DIGEST: ${{ inputs.confirmed_digest }}
+jobs:
+  handoff:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare pinned offline fixtures
+        env:
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          DEBUG_RUN: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && -z "${DEBUG_RUN}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]
+          [[ "$CANDIDATE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ && "$CANDIDATE_DIGEST" != "$PREVIOUS_DIGEST" ]]
+          w="$RUNNER_TEMP/offline-stream"
+          mkdir -p "$w/fixture"
+          trap 'rm -rf -- "$w/source"' EXIT
+          if ! (
+            set -e
+            [[ -n "$SOURCE_TOKEN" ]] &&
+            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0) &&
+            unset SOURCE_TOKEN &&
+            git init -q --bare "$w/source" &&
+            cd "$w/source" &&
+            timeout -k 5s 120s git -c credential.helper= -c http.followRedirects=false \
+              -c http.extraHeader="Authorization: Basic $auth" fetch --quiet --depth=1 --no-tags \
+              https://github.com/Lovappen/tryfun-chatbot.git "$SOURCE_SHA" &&
+            unset auth &&
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SOURCE_SHA" && "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$SOURCE_TREE" ]] &&
+            for f in DrainApp.java drain.py; do
+              path="tools/chat-budget/drain-app/$f"
+              [[ "$(git ls-tree FETCH_HEAD -- "$path")" =~ ^100(644|755)[[:space:]]blob[[:space:]] ]] || exit 1
+              git show "FETCH_HEAD:$path" >"$w/fixture/$f" || exit 1
+              [[ -s "$w/fixture/$f" ]] || exit 1
+            done
+          ) >/dev/null 2>&1; then
+            echo 'FAIL: fixture extraction'; exit 1
+          fi
+      - name: Extract both application archives without running image entrypoints
+        env:
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          w="$RUNNER_TEMP/offline-stream"
+          export DOCKER_CONFIG="$(mktemp -d)"
+          cid=''
+          cleanup() {
+            rm -rf -- "$DOCKER_CONFIG"
+            if [[ -n "$cid" ]]; then docker rm -fv "$cid" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          exec 3>&1 >/dev/null 2>&1
+          printf '%s\n' "$REGISTRY_TOKEN" | timeout 60s env -u REGISTRY_TOKEN docker login ccr.ccs.tencentyun.com -u "$REGISTRY_USER" --password-stdin
+          unset REGISTRY_TOKEN
+          for side in old new; do
+            digest="$PREVIOUS_DIGEST"
+            if [[ "$side" == new ]]; then digest="$CANDIDATE_DIGEST"; fi
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            ref="ccr.ccs.tencentyun.com/tryjoy/meta-chatbot@$digest"
+            pull="$ref"
+            if [[ "$side" == new ]]; then pull="ccr.ccs.tencentyun.com/tryjoy/meta-chatbot:$CANDIDATE_TAG"; fi
+            timeout -k 5s 360s docker pull --platform linux/amd64 "$pull"
+            docker image inspect "$pull" --format '{{json .RepoDigests}}' | jq -e --arg ref "$ref" 'index($ref)!=null'
+            cid=$(docker create --network none "$ref")
+            docker cp "$cid:/home/webapps/tryfun-chatbot-server/tryfun-chatbot-server-1.18.0-SNAPSHOT.jar" "$w/$side.jar"
+            docker rm -fv "$cid"
+            cid=''
+            [[ -f "$w/$side.jar" && ! -L "$w/$side.jar" ]]
+            mkdir "$w/$side"
+            unzip -qq "$w/$side.jar" 'BOOT-INF/classes/*' 'BOOT-INF/lib/*.jar' -d "$w/$side"
+            [[ -d "$w/$side/BOOT-INF/classes" && -d "$w/$side/BOOT-INF/lib" ]]
+            echo "PASS: $side archive" >&3
+          done
+      - name: Run isolated two-version streaming handoff and rollback
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/offline-stream"
+          jdk="${JAVA_HOME_8_X64:?}"
+          [[ -x "$jdk/bin/javac" ]]
+          fixture=docker.io/library/python@sha256:fbf2c61c22a913e496b04e7cba07834d2b927f92970b5d2b68fdb1f648773474
+          timeout 3m docker pull "$fixture" >/dev/null 2>&1
+          status=0
+          timeout -k 10s 6m docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges=true --pids-limit 768 --memory 5g --cpus 2 \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=768m,mode=1777 -w /tmp \
+            -v "$jdk:/jdk:ro" -v "$w/fixture:/fixture:ro" -v "$w/old:/old:ro" -v "$w/new:/new:ro" \
+            -e PATH=/jdk/bin:/usr/local/bin:/usr/bin:/bin -e HOME=/tmp \
+            -e RUNNER_ENVIRONMENT=github-hosted -e GITHUB_ACTIONS=true \
+            -e JAVA_TOOL_OPTIONS="-Xmx512m -XX:ActiveProcessorCount=2 -Djava.io.tmpdir=/tmp" \
+            "$fixture" python3 -I -B /fixture/drain.py >"$w/result" 2>"$w/diagnostics" || status=$?
+          if (( status != 0 )); then
+            grep -Exm1 'FAIL DRAIN [A-Z0-9_]{1,88}' "$w/result" || echo "FAIL: isolated job exit=$status"
+            exit 1
+          fi
+          grep -Fx 'PASS DRAIN old=2 candidate=2 rollback=2 terminal=6 upstream_posts=6 graceful=4' "$w/result"
+      - name: Clean isolated workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/offline-stream"
