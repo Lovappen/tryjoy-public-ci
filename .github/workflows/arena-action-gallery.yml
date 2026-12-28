@@ -201,6 +201,7 @@ jobs:
             exit "$status"
           fi
       - name: Check the signed ThreeRT package against a pinned Linux Flutter host
+        id: retained
         if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web'
         env:
           MODE: ${{ inputs.mode }}
@@ -239,7 +240,9 @@ jobs:
             exit "$status"
           fi
       - name: Compare matched WebGL and WGPU material frames on the runner
-        if: inputs.mode == 'wgpu-web'
+        if: >-
+          !cancelled() && inputs.mode == 'wgpu-web' &&
+          (steps.retained.outcome == 'success' || steps.retained.outcome == 'failure')
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
         run: |
@@ -250,6 +253,12 @@ jobs:
           export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package" NODE_NO_WARNINGS=1
           export ARENA_RETAINED_OUTPUT="$RUNNER_TEMP/arena-host/frames"
           export ARENA_RETAINED_WEB_METRICS="$RUNNER_TEMP/arena-host/comparison.json"
+          # A coverage mismatch still yields six complete reference frames.
+          # A failed source check remains a failure even if WebGL agrees.
+          if [[ ! -s "$ARENA_RETAINED_OUTPUT/retained-metrics.json" ]]; then
+            echo 'No complete frame set for the WebGL comparison (57)'
+            exit 57
+          fi
           (cd games/arena/web &&
             npm ci --ignore-scripts --no-audit --no-fund &&
             node_modules/.bin/playwright install chromium) >/dev/null 2>&1 ||
