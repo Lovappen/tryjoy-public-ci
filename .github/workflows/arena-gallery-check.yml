@@ -1,0 +1,165 @@
+name: Arena gallery publication check
+on:
+  workflow_dispatch:
+    inputs:
+      dashboard_sha:
+        description: Reviewed public dashboard commit (40 characters)
+        required: true
+        type: string
+      source_sha:
+        description: Captured PocketFun commit (40 characters)
+        required: true
+        type: string
+      capture_run_id:
+        description: Completed full gallery run ID
+        required: true
+        type: string
+      capture_attempt:
+        description: Successful full gallery run attempt
+        required: true
+        type: string
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out public validation support
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Set up Node.js 24
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Confirm successful capture attempt
+        env:
+          DASHBOARD_SHA: ${{ inputs.dashboard_sha }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RUN_ID: ${{ inputs.capture_run_id }}
+          ATTEMPT: ${{ inputs.capture_attempt }}
+          GH_TOKEN: ${{ github.token }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'echo "Capture attempt verification failed (51)"; exit 51' ERR
+          (
+            [[ -z "$DEBUG" && "$DASHBOARD_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+            [[ "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9][0-9]{0,5}$ ]]
+            mkdir "$RUNNER_TEMP/arena-gallery-check"
+            gh api "repos/Lovappen/tryjoy-public-ci/actions/runs/$RUN_ID/attempts/$ATTEMPT" |
+              jq -er --argjson attempt "$ATTEMPT" '
+                select(.event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
+                  and .run_attempt == $attempt and .head_branch == "main"
+                  and (.path | split("@")[0]) == ".github/workflows/arena-action-gallery.yml"
+                  and .actor.login == "LincolnTryJoy") | .updated_at
+              ' > "$RUNNER_TEMP/arena-gallery-check/captured-at"
+          ) >/dev/null 2>&1
+      - name: Fetch exact public dashboard and temporary data
+        env:
+          DASHBOARD_SHA: ${{ inputs.dashboard_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'echo "Public dashboard fetch failed (52)"; exit 52' ERR
+          (
+            cd "$RUNNER_TEMP/arena-gallery-check"
+            git init -q dashboard
+            cd dashboard
+            git -c credential.helper= -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch -q --depth=1 --no-tags https://github.com/Lovappen/PocketFun-public-ci.git "$DASHBOARD_SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$DASHBOARD_SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+            git clone --quiet --depth=1 --branch pages-data --no-tags https://github.com/Lovappen/PocketFun-public-ci.git ../pages-data
+            rm -rf ../pages-data/.git
+          ) >/dev/null 2>&1
+      - name: Fetch corresponding approved media archive
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          DRAFT: ${{ secrets.GUEST_SCREENSHOT_DRAFT }}
+          GH_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RUN_ID: ${{ inputs.capture_run_id }}
+          ATTEMPT: ${{ inputs.capture_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'echo "Private media retrieval failed (53)"; exit 53' ERR
+          (
+            [[ "$REPO" == Lovappen/PocketFun && "$DRAFT" =~ ^[0-9]+$ && -n "$GH_TOKEN" ]]
+            [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
+            [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft and .tag_name == "arena-visual-review-20261223"')" == true ]]
+            name="arena-action-gallery-full-${SOURCE_SHA}-$RUN_ID-$ATTEMPT.zip"
+            asset="$(gh api --paginate --slurp "repos/$REPO/releases/$DRAFT/assets?per_page=100" |
+              jq -er --arg name "$name" '
+                [ .[][] | select(.name == $name) ] |
+                select(length == 1) | .[0] |
+                select(.state == "uploaded" and .size > 0 and .size <= 268435456) | .id
+              ')"
+            [[ "$asset" =~ ^[0-9]+$ ]]
+            archive="$RUNNER_TEMP/arena-gallery-check/media.zip"
+            curl --fail --silent --location --retry 2 --max-time 300 --max-filesize 268435456 \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+              "https://api.github.com/repos/$REPO/releases/assets/$asset" --output "$archive"
+          ) >/dev/null 2>&1
+      - name: Validate and extract only the expected gallery files
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/arena-gallery-check"
+          status=0
+          python3 scripts/unpack-arena-action-gallery.py "$root/media.zip" "$root/media" >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            [[ "$status" =~ ^6[1-6]$ ]] || status=54
+            printf 'Gallery archive validation failed (%s)\n' "$status"
+            exit "$status"
+          fi
+      - name: Build and validate the dashboard preview
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RUN_ID: ${{ inputs.capture_run_id }}
+          ATTEMPT: ${{ inputs.capture_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          if ! command -v ffprobe >/dev/null; then
+            (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg) >/dev/null 2>&1 ||
+              { echo 'Media validator installation failed (55)'; exit 55; }
+          fi
+          root="$RUNNER_TEMP/arena-gallery-check"
+          cd "$root/dashboard"
+          captured_at="$(cat "$root/captured-at")"
+          node scripts/ingest-arena-actions.mjs --source "$root/media" --pages-data "$root/pages-data" \
+            --source-sha "$SOURCE_SHA" --run-id "$RUN_ID" --attempt "$ATTEMPT" --captured-at "$captured_at" >/dev/null 2>&1 ||
+            { echo 'Dashboard gallery ingestion failed (56)'; exit 56; }
+          node scripts/assemble-site.mjs --pages-data "$root/pages-data" --out "$root/site" >/dev/null 2>&1 ||
+            { echo 'Dashboard assembly failed (57)'; exit 57; }
+          node scripts/validate-dashboard.mjs --site "$root/site" >/dev/null 2>&1 ||
+            { echo 'Dashboard validation failed (58)'; exit 58; }
+      - name: Verify the gallery in Chromium
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          root="$RUNNER_TEMP/arena-gallery-check"
+          mkdir "$root/playwright"
+          (npm install --prefix "$root/playwright" --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright@1.57.0 &&
+            "$root/playwright/node_modules/.bin/playwright" install --with-deps chromium) >/dev/null 2>&1 ||
+            { echo 'Chromium setup failed (59)'; exit 59; }
+          cd "$root/dashboard"
+          node scripts/smoke-arena-gallery.mjs "$root/site" "$root/playwright/node_modules/playwright/index.mjs" >/dev/null 2>&1 ||
+            { echo 'Dashboard gallery browser check failed (60)'; exit 60; }
+      - name: Remove the runner-local validation copy
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/arena-gallery-check" >/dev/null 2>&1

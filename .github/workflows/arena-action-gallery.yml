@@ -149,7 +149,7 @@ jobs:
           umask 077
           [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full)$ ]]
           mkdir "$RUNNER_TEMP/arena-review"
-          archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
           status=0
           node scripts/pack-arena-action-gallery.mjs "$MODE" "$RUNNER_TEMP/arena-gallery" "$archive" >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
@@ -171,7 +171,7 @@ jobs:
             [[ "$REPO" == Lovappen/PocketFun && "$DRAFT" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full)$ ]]
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
             [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft and .tag_name == "arena-visual-review-20261223"')" == true ]]
-            archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+            archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
             [[ -f "$archive" && ! -L "$archive" ]]
             curl --fail --silent --output /dev/null --retry 2 --max-time 300 \
               -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' \
