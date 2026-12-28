@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, scene-android, wgpu, wgpu-web]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, scene-android, wgpu, wgpu-web, wgpu-full]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -54,7 +54,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify optional official Linux runtime artifact
-        if: inputs.linux_runtime != '' && (inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web')
+        if: inputs.linux_runtime != '' && (inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full')
         env:
           LINUX_RUNTIME: ${{ inputs.linux_runtime }}
           GH_TOKEN: ${{ github.token }}
@@ -110,7 +110,7 @@ jobs:
             rm -rf .git
           ) >/dev/null 2>&1
       - name: Fetch approved full asset snapshot
-        if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full'
+        if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full' || inputs.mode == 'wgpu-full'
         env:
           REPO: ${{ secrets.GUEST_ASSET_REPOSITORY }}
           SHA: ${{ secrets.GUEST_ASSET_SHA }}
@@ -176,7 +176,7 @@ jobs:
             rm -- "$archive" "$png/members"
           ) >/dev/null 2>&1
       - name: Import approved assets
-        if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full'
+        if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full' || inputs.mode == 'wgpu-full'
         run: |
           set -euo pipefail
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
@@ -225,7 +225,7 @@ jobs:
           fi
       - name: Check the signed ThreeRT package against a pinned Linux Flutter host
         id: retained
-        if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web'
+        if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full'
         env:
           MODE: ${{ inputs.mode }}
           CUSTOM_RUNTIME: ${{ inputs.linux_runtime != '' }}
@@ -258,11 +258,16 @@ jobs:
           export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
           export ARENA_THREERT_LIBRARY="$host/libpocket_flutter.so" XDG_RUNTIME_DIR="$host"
           export WGPU_BACKEND=vulkan PYTHONDONTWRITEBYTECODE=1 NODE_NO_WARNINGS=1
-          if [[ "$MODE" == wgpu-web ]]; then
+          if [[ "$MODE" == wgpu-web || "$MODE" == wgpu-full ]]; then
             export ARENA_WGPU_REFERENCE=s2 ARENA_RETAINED_OUTPUT="$host/frames"
           fi
           status=0
-          timeout 300s node games/arena/scripts/check-retained-source.mjs >/dev/null 2>&1 || status=$?
+          deadline=300s
+          if [[ "$MODE" == wgpu-full ]]; then
+            export ARENA_WGPU_FULL=1
+            deadline=3000s
+          fi
+          timeout "$deadline" node games/arena/scripts/check-retained-source.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
             if ((status < 101 || status > 247)); then status=55; fi
             printf 'ThreeRT renderer check failed (%s)\n' "$status"
@@ -270,9 +275,10 @@ jobs:
           fi
       - name: Compare matched WebGL and WGPU material frames on the runner
         if: >-
-          !cancelled() && inputs.mode == 'wgpu-web' &&
+          !cancelled() && (inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full') &&
           (steps.retained.outcome == 'success' || steps.retained.outcome == 'failure')
         env:
+          MODE: ${{ inputs.mode }}
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
         run: |
           set -euo pipefail
@@ -282,7 +288,7 @@ jobs:
           export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package" NODE_NO_WARNINGS=1
           export ARENA_RETAINED_OUTPUT="$RUNNER_TEMP/arena-host/frames"
           export ARENA_RETAINED_WEB_METRICS="$RUNNER_TEMP/arena-host/comparison.json"
-          # A coverage mismatch still yields six complete reference frames.
+          # A nonfatal CPU coverage mismatch still yields a complete reference set.
           # A failed source check remains a failure even if WebGL agrees.
           if [[ ! -s "$ARENA_RETAINED_OUTPUT/retained-metrics.json" ]]; then
             echo 'No complete frame set for the WebGL comparison (57)'
@@ -293,7 +299,12 @@ jobs:
             node_modules/.bin/playwright install chromium) >/dev/null 2>&1 ||
               { echo 'WebGL reference preparation failed (51)'; exit 51; }
           status=0
-          timeout 300s node games/arena/scripts/check-retained-web.mjs >/dev/null 2>&1 || status=$?
+          deadline=300s
+          if [[ "$MODE" == wgpu-full ]]; then
+            export ARENA_WGPU_FULL=1
+            deadline=3300s
+          fi
+          timeout "$deadline" node games/arena/scripts/check-retained-web.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
             if ((status < 170 || status > 232)); then status=56; fi
             printf 'WebGL and WGPU comparison failed (%s)\n' "$status"
