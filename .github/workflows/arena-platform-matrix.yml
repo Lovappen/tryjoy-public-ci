@@ -26,6 +26,10 @@ on:
         description: Capture Luna S4 with the reviewed Unity motion export on iOS and Android
         default: false
         type: boolean
+      ablate_strain:
+        description: Disable strain for the reviewed mobile pilot comparison
+        default: false
+        type: boolean
       include_assets:
         description: Import the approved full Arena asset snapshot for Linux or Android
         required: false
@@ -72,6 +76,7 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
           INCLUDE_ASSETS: ${{ inputs.include_assets }}
           UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot }}
+          ABLATE_STRAIN: ${{ inputs.ablate_strain }}
           SAVE_SCREENSHOTS: ${{ inputs.save_screenshots }}
           SAVE_DIAGNOSTIC: ${{ inputs.save_diagnostic }}
           POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
@@ -88,6 +93,7 @@ jobs:
           if [[ "$UNITY_MOTION_PILOT" == true ]]; then
             [[ "$INCLUDE_ASSETS" != true && "$SAVE_DIAGNOSTIC" != true ]] || exit 44
           fi
+          [[ "$ABLATE_STRAIN" != true || "$UNITY_MOTION_PILOT" == true ]] || exit 44
           matrix_json="$(python3 - "$PLATFORMS" "$INCLUDE_ASSETS" "$UNITY_MOTION_PILOT" <<'PY'
           import json, sys
 
@@ -208,6 +214,7 @@ jobs:
           SHA: ${{ inputs.source_sha }}
           INCLUDE_ASSETS: ${{ inputs.include_assets }}
           UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot }}
+          ABLATE_STRAIN: ${{ inputs.ablate_strain }}
           DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
@@ -225,7 +232,11 @@ jobs:
             if [[ "$UNITY_MOTION_PILOT" == true ]]; then
               [[ "$REPO" == Lovappen/PocketFun ]]
               [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
-              motion="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-motion" --jq '.object.sha')"
+              pilot_ref=test/arena-sdk-motion
+              if [[ "$ABLATE_STRAIN" == true ]]; then
+                pilot_ref=test/arena-sdk-retained
+              fi
+              motion="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/$pilot_ref" --jq '.object.sha')"
               [[ "$SHA" == "$motion" ]]
               signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
               [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
@@ -341,6 +352,7 @@ jobs:
         env:
           POCKET_ARENA_MATRIX_REPORT_PROBE: '1'
           POCKETFUN_ARENA_UNITY_MOTION_PILOT: ${{ inputs.unity_motion_pilot && '1' || '' }}
+          POCKETFUN_ABLATE_STRAIN: ${{ inputs.ablate_strain && '1' || '' }}
         run: |
           set -euo pipefail
           umask 077
