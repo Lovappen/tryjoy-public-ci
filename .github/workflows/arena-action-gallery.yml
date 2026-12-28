@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, volume, scene, scene-android, scene-web, scene-bench, three-web, three-camera, three-curves, threert-s4, wgpu, wgpu-web, wgpu-full, wgpu-bench]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, volume, scene, scene-android, scene-web, scene-bench, three-web, three-camera, three-curves, three-s4-curves, threert-s4, wgpu, wgpu-web, wgpu-full, wgpu-bench]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -152,7 +152,7 @@ jobs:
           umask 077
           packages=()
           if ! command -v convert >/dev/null; then packages+=(imagemagick); fi
-          if [[ "$MODE" == pilot || "$MODE" == full || "$MODE" == scene-web || "$MODE" == scene-bench || "$MODE" == three-web || "$MODE" == three-camera || "$MODE" == three-curves || "$MODE" == threert-s4 ]]; then
+          if [[ "$MODE" == pilot || "$MODE" == full || "$MODE" == scene-web || "$MODE" == scene-bench || "$MODE" == three-web || "$MODE" == three-camera || "$MODE" == three-curves || "$MODE" == three-s4-curves || "$MODE" == threert-s4 ]]; then
             if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then packages+=(ffmpeg); fi
             if ! command -v zip >/dev/null; then packages+=(zip); fi
           fi
@@ -433,7 +433,7 @@ jobs:
             exit "$status"
           fi
       - name: Capture original Three.js WebGL action
-        if: inputs.mode == 'three-web' || inputs.mode == 'three-camera' || inputs.mode == 'three-curves'
+        if: inputs.mode == 'three-web' || inputs.mode == 'three-camera' || inputs.mode == 'three-curves' || inputs.mode == 'three-s4-curves'
         timeout-minutes: 24
         env:
           MODE: ${{ inputs.mode }}
@@ -452,6 +452,7 @@ jobs:
           case "$MODE" in
             three-camera) args+=(--s4-camera) ;;
             three-curves) args+=(--source-curves) ;;
+            three-s4-curves) args+=(--s4-curves) ;;
           esac
           status=0
           timeout --kill-after=10s 1300s node games/arena/scripts/capture-three-web.mjs "$RUNNER_TEMP/arena-gallery" "${args[@]}" >/dev/null 2>&1 || status=$?
@@ -501,14 +502,14 @@ jobs:
             exit "$status"
           fi
       - name: Validate and pack final media only
-        if: inputs.mode == 'pilot' || inputs.mode == 'full' || inputs.mode == 'scene-web' || inputs.mode == 'three-web' || inputs.mode == 'three-camera' || inputs.mode == 'three-curves' || inputs.mode == 'threert-s4'
+        if: inputs.mode == 'pilot' || inputs.mode == 'full' || inputs.mode == 'scene-web' || inputs.mode == 'three-web' || inputs.mode == 'three-camera' || inputs.mode == 'three-curves' || inputs.mode == 'three-s4-curves' || inputs.mode == 'threert-s4'
         env:
           MODE: ${{ inputs.mode }}
           SHA: ${{ inputs.source_sha }}
         run: |
           set -euo pipefail
           umask 077
-          [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full|scene-web|three-web|three-camera|three-curves|threert-s4)$ ]]
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full|scene-web|three-web|three-camera|three-curves|three-s4-curves|threert-s4)$ ]]
           mkdir "$RUNNER_TEMP/arena-review"
           archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
           status=0
@@ -519,7 +520,7 @@ jobs:
             exit "$status"
           fi
       - name: Transfer final media to existing private review draft
-        if: inputs.mode == 'pilot' || inputs.mode == 'full' || inputs.mode == 'scene-web' || inputs.mode == 'three-web' || inputs.mode == 'three-camera' || inputs.mode == 'three-curves' || inputs.mode == 'threert-s4'
+        if: inputs.mode == 'pilot' || inputs.mode == 'full' || inputs.mode == 'scene-web' || inputs.mode == 'three-web' || inputs.mode == 'three-camera' || inputs.mode == 'three-curves' || inputs.mode == 'three-s4-curves' || inputs.mode == 'threert-s4'
         env:
           REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
           DRAFT: ${{ secrets.GUEST_SCREENSHOT_DRAFT }}
@@ -530,7 +531,7 @@ jobs:
           set -euo pipefail
           trap 'echo "Private media transfer failed (48)"; exit 48' ERR
           (
-            [[ "$REPO" == Lovappen/PocketFun && "$DRAFT" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full|scene-web|three-web|three-camera|three-curves|threert-s4)$ ]]
+            [[ "$REPO" == Lovappen/PocketFun && "$DRAFT" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$MODE" =~ ^(pilot|full|scene-web|three-web|three-camera|three-curves|three-s4-curves|threert-s4)$ ]]
             [[ "$(gh api "repos/$REPO" --jq '.private')" == true ]]
             [[ "$(gh api "repos/$REPO/releases/$DRAFT" --jq '.draft and .tag_name == "arena-visual-review-20261223"')" == true ]]
             archive="$RUNNER_TEMP/arena-review/arena-action-gallery-$MODE-${SHA}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
