@@ -7,9 +7,9 @@ on:
         required: true
         type: string
       mode:
-        description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
+        description: Capture the gallery or verify original models in the live viewer, WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, volume, scene, scene-android, scene-web, scene-bench, three-web, three-camera, three-curves, three-s4-curves, threert-s4, threert-curves, wgpu, wgpu-web, wgpu-full, wgpu-bench]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, volume, scene, scene-android, scene-web, scene-bench, three-web, three-camera, three-curves, three-s4-curves, threert-s4, threert-curves, wgpu, wgpu-web, wgpu-full, wgpu-bench, viewer-live]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -45,7 +45,7 @@ jobs:
   capture:
     if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
     runs-on: ${{ inputs.mode == 'scene' && (inputs.scene_macos_26 && 'macos-26' || 'macos-15') || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.mode == 'scene' && 30 || inputs.mode == 'scene-android' && 40 || 120 }}
+    timeout-minutes: ${{ inputs.mode == 'viewer-live' && 12 || inputs.mode == 'scene' && 30 || inputs.mode == 'scene-android' && 40 || 120 }}
     permissions:
       contents: read
       actions: read
@@ -151,7 +151,7 @@ jobs:
           set -euo pipefail
           umask 077
           packages=()
-          if ! command -v convert >/dev/null; then packages+=(imagemagick); fi
+          if [[ "$MODE" != viewer-live ]] && ! command -v convert >/dev/null; then packages+=(imagemagick); fi
           if [[ "$MODE" == pilot || "$MODE" == full || "$MODE" == scene-web || "$MODE" == scene-bench || "$MODE" == three-web || "$MODE" == three-camera || "$MODE" == three-curves || "$MODE" == three-s4-curves || "$MODE" == threert-s4 || "$MODE" == threert-curves ]]; then
             if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then packages+=(ffmpeg); fi
             if ! command -v zip >/dev/null; then packages+=(zip); fi
@@ -190,6 +190,33 @@ jobs:
           export GUEST_ASSET_ROOT="$RUNNER_TEMP/arena-input" ARENA_LEGACY_LFS_ZIP="$RUNNER_TEMP/arena-input.zip"
           cd "$RUNNER_TEMP/arena-source"
           npm run check:assets >/dev/null 2>&1 || { echo 'Approved asset import failed (43)'; exit 43; }
+      - name: Verify live viewer with the reviewed local model
+        if: inputs.mode == 'viewer-live'
+        timeout-minutes: 8
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          source="$RUNNER_TEMP/arena-source"
+          web="$source/games/arena/web"
+          model="$source/games/arena/assets/luna_skin.glb"
+          if [[ ! -f "$model" || -L "$model" || ! -s "$model" ]]; then exit 220; fi
+          (cd "$web" &&
+            npm ci --ignore-scripts --no-audit --no-fund &&
+            node_modules/.bin/playwright install chromium) >/dev/null 2>&1 || exit 221
+          status=0
+          timeout --kill-after=10s 180s node scripts/smoke-arena-viewer.mjs \
+            "$web/node_modules/playwright/index.mjs" "$RUNNER_TEMP/arena-pngjs/package/lib/png.js" "$model" \
+            >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status == 124 || status == 137)); then status=239
+            elif ((status < 222 || status > 238)); then status=222
+            fi
+            printf 'Live viewer check failed (%s)\n' "$status"
+            exit "$status"
+          fi
       - name: Check staged footwear mesh integrity
         if: inputs.mode == 'mesh' || inputs.mode == 'mesh-full'
         run: |
