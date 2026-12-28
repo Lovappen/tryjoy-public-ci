@@ -104,6 +104,39 @@ try {
   await openComparison("curves");
   await checkPlayback("-luna-s4-0-threejs-web.mp4", "-luna-s4-0-threejs-source-curves.mp4", true);
 
+  const s4CurvesSuffix = "-luna-s4-0-threejs-s4-curves.mp4";
+  const s4CurvesLabel = "Three.js · S4 近似机位 · 7 条原旋转曲线切线近似（非 Unity 录屏）";
+  async function checkCurveComparison(leftLabel, leftSuffix) {
+    phase = 173;
+    const clips = pair.locator("video");
+    assert.equal(await clips.nth(0).getAttribute("aria-label"), leftLabel);
+    assert.equal(await clips.nth(1).getAttribute("aria-label"), s4CurvesLabel);
+    assert.equal(await focus.getAttribute("aria-pressed"), "false");
+    if (await variant.count()) assert.ok(await variant.isHidden());
+    await checkPlayback(leftSuffix, s4CurvesSuffix, true);
+  }
+
+  await openComparison("s4curves");
+  await checkCurveComparison("Three.js · S4 近似机位 · 原 GLB（非 Unity 录屏）", "-luna-s4-0-threejs-s4-camera.mp4");
+
+  phase = 172;
+  await right.selectOption("curveview");
+  await page.waitForURL(current => current.searchParams.get("compare") === "curveview");
+  const originalCurvesLabel = "Three.js WebGL · 原机位 · 7 条原旋转曲线切线近似（非 Unity 录屏）";
+  await checkCurveComparison(originalCurvesLabel, "-luna-s4-0-threejs-source-curves.mp4");
+
+  await openComparison("curveview");
+  await checkCurveComparison(originalCurvesLabel, "-luna-s4-0-threejs-source-curves.mp4");
+
+  await openComparison("sdkcurves");
+  phase = 173;
+  const sdkVideos = pair.locator("video");
+  assert.equal(await sdkVideos.nth(0).getAttribute("aria-label"), "ThreeRT CPU 软件离屏 · SDK 实验版");
+  assert.equal(await sdkVideos.nth(1).getAttribute("aria-label"),
+    "ThreeRT CPU 软件离屏 · SDK 实验版 · SDK 按 7 条原曲线采样（非 Unity 录屏）");
+  assert.ok(await variant.isHidden());
+  await checkPlayback("-luna-s4-0-threert-sdk.mp4", "-luna-s4-0-threert-source-curves.mp4", true);
+
   phase = 172;
   await right.selectOption("scene");
   await page.waitForURL(url);
