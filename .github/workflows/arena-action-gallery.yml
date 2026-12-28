@@ -15,6 +15,10 @@ on:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
         type: string
         required: false
+      wgpu_gallery:
+        description: Use the verified Vulkan runtime for pilot or full gallery rendering
+        type: boolean
+        default: false
       allow_reviewed_footwear_head:
         description: Confirm review of the current signed Arena footwear branch head
         type: boolean
@@ -49,12 +53,15 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Validate WGPU gallery mode
+        if: inputs.wgpu_gallery && inputs.mode != 'pilot' && inputs.mode != 'full'
+        run: exit 47
       - name: Check out public capture workflow support
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Verify optional official Linux runtime artifact
-        if: inputs.linux_runtime != '' && (inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full')
+        if: inputs.linux_runtime != '' && (inputs.wgpu_gallery || inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full')
         env:
           LINUX_RUNTIME: ${{ inputs.linux_runtime }}
           GH_TOKEN: ${{ github.token }}
@@ -224,10 +231,8 @@ jobs:
             exit "$status"
           fi
       - name: Check the signed ThreeRT package against a pinned Linux Flutter host
-        id: retained
-        if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full'
+        if: inputs.wgpu_gallery || inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full'
         env:
-          MODE: ${{ inputs.mode }}
           CUSTOM_RUNTIME: ${{ inputs.linux_runtime != '' }}
         run: |
           set -euo pipefail
@@ -253,7 +258,16 @@ jobs:
             printf '%s  libpocket_flutter.so\n' '1ef146a2eaf0b79b320b4db340dbe12b64b622e107f081e6e6b6588c3d92e8da' | sha256sum --check -
             rm host.tar.gz
           ) >/dev/null 2>&1
-          trap - ERR
+      - name: Verify retained scene using the prepared Vulkan runtime
+        id: retained
+        if: inputs.mode == 'wgpu' || inputs.mode == 'wgpu-web' || inputs.mode == 'wgpu-full'
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          host="$RUNNER_TEMP/arena-host"
           cd "$RUNNER_TEMP/arena-source"
           export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
           export ARENA_THREERT_LIBRARY="$host/libpocket_flutter.so" XDG_RUNTIME_DIR="$host"
@@ -373,6 +387,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           FIXED_CAMERA: ${{ inputs.fixed_camera }}
           CAMERA_POLICY: ${{ inputs.camera_policy }}
+          WGPU_GALLERY: ${{ inputs.wgpu_gallery }}
         run: |
           set -euo pipefail
           umask 077
@@ -381,6 +396,12 @@ jobs:
           cd "$RUNNER_TEMP/arena-source"
           args=()
           if [[ "$MODE" == pilot ]]; then args+=(--pilot); fi
+          if [[ "$WGPU_GALLERY" == true ]]; then
+            host="$RUNNER_TEMP/arena-host"
+            export ARENA_THREERT_LIBRARY="$host/libpocket_flutter.so" XDG_RUNTIME_DIR="$host"
+            export WGPU_BACKEND=vulkan PYTHONDONTWRITEBYTECODE=1
+            args+=(--wgpu)
+          fi
           if [[ "$FIXED_CAMERA" == true ]]; then
             args+=(--fixed-camera)
           else
