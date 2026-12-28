@@ -27,21 +27,35 @@ try {
     throw new Error();
   }
   const focus = pair.getByRole("button", { name: "循环 2.33–3.00 秒", exact: true });
-  await focus.click();
-  await page.waitForFunction(() => {
-    const videos = [...document.querySelectorAll(".arena-scene-pair video")];
-    return videos.length === 2 && videos.every(video => Math.abs(video.duration - 8) <= 1 / 12);
-  });
+  async function checkPlayback(leftSuffix) {
+    phase = 173;
+    await focus.click();
+    await page.waitForFunction(suffixes => {
+      const videos = [...document.querySelectorAll(".arena-scene-pair video")];
+      return videos.length === 2 && videos.every((video, index) => video.currentSrc &&
+        new URL(video.currentSrc).pathname.endsWith(suffixes[index]) && Math.abs(video.duration - 8) <= 1 / 12);
+    }, [leftSuffix, "-luna-s4-0-flutter-scene.mp4"]);
 
-  phase = 174;
-  await page.waitForFunction(() => {
-    const [a, b] = document.querySelectorAll(".arena-scene-pair video");
-    return !a.paused && !b.paused && a.currentTime >= 2.50 && a.currentTime <= 3.09 &&
-      b.currentTime >= 2.50 && b.currentTime <= 3.09 && Math.abs(a.currentTime - b.currentTime) <= 1 / 12;
-  });
-  phase = 175;
-  await pair.getByRole("button", { name: "暂停对照", exact: true }).click();
-  await page.waitForFunction(() => [...document.querySelectorAll(".arena-scene-pair video")].every(video => video.paused));
+    phase = 174;
+    await page.waitForFunction(() => {
+      const [a, b] = document.querySelectorAll(".arena-scene-pair video");
+      return !a.paused && !b.paused && a.currentTime >= 2.50 && a.currentTime <= 3.09 &&
+        b.currentTime >= 2.50 && b.currentTime <= 3.09 && Math.abs(a.currentTime - b.currentTime) <= 1 / 12;
+    });
+    phase = 175;
+    await pair.getByRole("button", { name: "暂停对照", exact: true }).click();
+    await page.waitForFunction(() => {
+      const videos = [...document.querySelectorAll(".arena-scene-pair video")];
+      return videos.length === 2 && videos.every(video => video.paused);
+    });
+  }
+  await checkPlayback("-luna-s4-0.mp4");
+  const variant = pair.getByRole("combobox", { name: "ThreeRT 版本", exact: true });
+  if (await variant.count()) {
+    phase = 173;
+    await variant.selectOption({ label: "SDK 实验版" });
+    await checkPlayback("-luna-s4-0-threert-sdk.mp4");
+  }
 
   phase = 176;
   await dialog.getByRole("button", { name: "播放短视频", exact: true }).click();
