@@ -3,12 +3,12 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 const [, , mode, directory, archive] = process.argv;
-if (!['pilot', 'full', 'scene-web'].includes(mode) || !isAbsolute(directory ?? '') || !isAbsolute(archive ?? '')) process.exit(61);
+if (!['pilot', 'full', 'scene-web', 'threert-s4'].includes(mode) || !isAbsolute(directory ?? '') || !isAbsolute(archive ?? '')) process.exit(61);
 
 const roles = ['luna', 'kitsune', 'lilith', 'nako', 'queena', 'stella'];
 const postureRoles = new Set(['kitsune', 'queena', 'stella']);
 const basenames = [];
-if (mode === 'scene-web') {
+if (mode === 'scene-web' || mode === 'threert-s4') {
   basenames.push('luna-s4-0');
 } else if (mode === 'pilot') {
   basenames.push('luna-s2-0', 'luna-s2-1');
