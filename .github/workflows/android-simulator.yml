@@ -54,6 +54,8 @@ jobs:
             java -version 2>&1 | grep -q 'version "17\.'
             image='system-images;android-35;google_apis;x86_64'
             umask 022
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
             sdkmanager --install 'platform-tools' 'emulator' 'platforms;android-35' "$image"
             sudo groupadd -f kvm
             sudo chgrp kvm /dev/kvm
@@ -83,6 +85,20 @@ jobs:
               -gpu swiftshader_indirect -no-snapshot -no-boot-anim -accel on &
             timeout 240 adb -s emulator-5554 wait-for-device
             timeout 240 bash -c 'until [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+            for firewall in iptables ip6tables; do
+              sudo "$firewall" -I OUTPUT 1 -o lo -m owner --uid-owner "$emulator_uid" \
+                -m conntrack ! --ctstate ESTABLISHED,RELATED -j REJECT
+            done
+            sudo -u android-audit python3 - <<'PYCODE'
+          import socket
+          for host, port in (("127.0.0.1", 5037), ("::1", 5037), ("1.1.1.1", 443), ("2606:4700:4700::1111", 443)):
+              try:
+                  with socket.create_connection((host, port), timeout=3):
+                      raise SystemExit(1)
+              except OSError:
+                  pass
+          PYCODE
+            adb -s emulator-5554 shell true
           ) >/dev/null 2>&1
           status=$?
           set -e
@@ -141,9 +157,12 @@ jobs:
             set -e
             git init -q
             auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
-            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
-              -c protocol.file.allow=never -c protocol.ext.allow=never \
-              fetch -q --depth=1 --no-tags "https://github.com/$SOURCE.git" "$SHA"
+            GIT_CONFIG_COUNT=4 \
+              GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
+              GIT_CONFIG_KEY_1=http.extraHeader GIT_CONFIG_VALUE_1="Authorization: Basic $auth" \
+              GIT_CONFIG_KEY_2=protocol.file.allow GIT_CONFIG_VALUE_2=never \
+              GIT_CONFIG_KEY_3=protocol.ext.allow GIT_CONFIG_VALUE_3=never \
+              git fetch -q --depth=1 --no-tags "https://github.com/$SOURCE.git" "$SHA"
             [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
             git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
             rm -rf .git
@@ -210,9 +229,41 @@ jobs:
           ) >/dev/null 2>&1 || status=$?
           printf 'Private package resolution exit: %d\n' "$status"
           [[ "$status" == 0 ]] || exit "$status"
-          sudo --non-interactive /usr/bin/unshare --net -- /usr/bin/setpriv \
-            --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
-            "${clean_env[@]}" /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
+          output="$RUNNER_TEMP/android-audit-output"
+          mkdir -m 700 "$output"
+          source="$RUNNER_TEMP/source"
+          shell="$RUNNER_TEMP/android_audit_shell"
+          base_apk="$shell/build/app/outputs/flutter-apk/app-debug.apk"
+          build_tools=$(realpath "$ANDROID_HOME/build-tools")
+          java=$(realpath "$JAVA_HOME_17_X64")
+          sandbox_mounts=(
+            --ro-bind /usr/bin /usr/bin
+            --ro-bind /usr/lib /usr/lib
+            --symlink usr/bin /bin
+            --symlink usr/lib /lib
+            --symlink usr/lib64 /lib64
+            --ro-bind-try /usr/lib64 /usr/lib64
+            --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache
+            --ro-bind "$source" "$source"
+            --ro-bind "$RUNNER_TEMP/private-pub" "$RUNNER_TEMP/private-pub"
+            --ro-bind "$base_apk" "$base_apk"
+            --ro-bind "$sdk" "$sdk"
+            --ro-bind "$java" "$java"
+            --ro-bind "$build_tools" /android-sdk/build-tools
+            --bind "$output" /out
+          )
+          if [[ -e /usr/bin/adb ]]; then
+            sandbox_mounts+=(--ro-bind /dev/null /usr/bin/adb)
+          fi
+          sudo --non-interactive /usr/bin/bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts \
+            --unshare-cgroup-try --die-with-parent --new-session \
+            --cap-add CAP_SETUID --cap-add CAP_SETGID --proc /proc --dev /dev --tmpfs /tmp \
+            "${sandbox_mounts[@]}" --remount-ro / --chdir "$source" -- \
+            /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
+            /usr/bin/env -i "PATH=$sdk/bin:$java/bin:/usr/bin:/bin" "JAVA_HOME=$java" \
+            ANDROID_HOME=/android-sdk HOME=/tmp TMPDIR=/tmp \
+            "ANDROID_AUDIT_SHELL=$shell" ANDROID_AUDIT_APK=/out/android-audit.apk \
+            /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
           printf 'Private Android APK build exit: %d\n' "$status"
           exit "$status"
 
@@ -226,7 +277,9 @@ jobs:
           app_id=com.tryfun.ci.android_audit_shell
           status=0
           (
-            "$adb" -s "$serial" install "$RUNNER_TEMP/android-audit.apk" || exit 21
+            apk="$RUNNER_TEMP/android-audit-output/android-audit.apk"
+            [[ -f "$apk" && ! -L "$apk" && -s "$apk" ]] || exit 20
+            "$adb" -s "$serial" install "$apk" || exit 21
             "$adb" -s "$serial" shell am start -W -n "$app_id/.MainActivity" >"$RUNNER_TEMP/android-audit-launch" || exit 22
             grep -q '^Status: ok' "$RUNNER_TEMP/android-audit-launch" || exit 22
             for ((attempt=0; attempt<60; attempt++)); do
@@ -255,6 +308,6 @@ jobs:
           sudo pkill -u android-audit >/dev/null 2>&1 || true
           sudo userdel --remove android-audit >/dev/null 2>&1 || true
           rm -rf -- "$RUNNER_TEMP/android-audit-home" "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" \
-            "$RUNNER_TEMP/pinned.tar.gz" "$RUNNER_TEMP/android-audit.apk" "$RUNNER_TEMP/android_audit_shell" \
+            "$RUNNER_TEMP/pinned.tar.gz" "$RUNNER_TEMP/android-audit-output" "$RUNNER_TEMP/android_audit_shell" \
             "$RUNNER_TEMP/android-audit-adb" "$RUNNER_TEMP/android-audit-launch" "$RUNNER_TEMP/android-audit-runtime" \
             "$RUNNER_TEMP/android-audit-public-pub" "$RUNNER_TEMP/android-audit-public-gradle" >/dev/null 2>&1
