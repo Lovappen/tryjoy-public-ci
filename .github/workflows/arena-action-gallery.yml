@@ -259,7 +259,7 @@ jobs:
           status=0
           timeout 300s node games/arena/scripts/check-retained-source.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
-            if ((status < 101 || status > 199)); then status=55; fi
+            if ((status < 101 || status > 247)); then status=55; fi
             printf 'ThreeRT renderer check failed (%s)\n' "$status"
             exit "$status"
           fi
@@ -290,7 +290,7 @@ jobs:
           status=0
           timeout 300s node games/arena/scripts/check-retained-web.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
-            if ((status < 170 || status > 199)); then status=56; fi
+            if ((status < 170 || status > 232)); then status=56; fi
             printf 'WebGL and WGPU comparison failed (%s)\n' "$status"
             exit "$status"
           fi
