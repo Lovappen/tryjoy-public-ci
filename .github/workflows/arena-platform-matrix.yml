@@ -225,8 +225,8 @@ jobs:
             if [[ "$UNITY_MOTION_PILOT" == true ]]; then
               [[ "$REPO" == Lovappen/PocketFun ]]
               [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
-              retained="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-retained" --jq '.object.sha')"
-              [[ "$SHA" == "$retained" ]]
+              motion="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-motion" --jq '.object.sha')"
+              [[ "$SHA" == "$motion" ]]
               signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
               [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
             elif [[ "$INCLUDE_ASSETS" == true ]]; then
@@ -593,6 +593,9 @@ jobs:
               done
 
               [[ "$TARGET_PLATFORM" != ios || "$metrics_src" == ios-metrics.json ]] || exit 88
+              if [[ "$UNITY_MOTION_PILOT" == true && "$TARGET_PLATFORM" == android ]]; then
+                [[ "$metrics_src" == android-metrics.json ]] || exit 88
+              fi
               clean_metrics=""
               if [[ -n "$metrics_src" ]]; then
                 clean_metrics="$shot_dir/.sanitized-metrics.json"
