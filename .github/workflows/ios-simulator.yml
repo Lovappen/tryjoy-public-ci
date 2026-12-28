@@ -1,0 +1,135 @@
+name: Isolated iOS simulator
+run-name: iOS simulator
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Approved full private revision
+        type: string
+        required: true
+permissions: {}
+jobs:
+  simulator:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Validate dispatch and runner
+        env:
+          SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
+          SHA: ${{ inputs.source_sha }}
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
+          HOST: ${{ runner.environment }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          [[ "$HOST" == github-hosted && -z "$DEBUG" ]]
+          [[ "$SOURCE" =~ ^Lovappen/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$APP_PATH" =~ ^[A-Za-z0-9_-]+$ ]]
+
+      - name: Set up pinned Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+        env:
+          PUB_CACHE: ${{ runner.temp }}/private-pub
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: false
+          pub-cache: false
+
+      - name: Fetch exact private revision and pinned dependencies
+        env:
+          SOURCE: ${{ vars.ISOLATED_DART_SOURCE }}
+          SHA: ${{ inputs.source_sha }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$TOKEN" ]]
+          mkdir "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          set +e
+          (
+            set -e
+            git init -q
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
+            git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch -q --depth=1 --no-tags "https://github.com/$SOURCE.git" "$SHA"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            rm -rf .git
+            GH_TOKEN="$TOKEN" gh release download mobile-online-deps-3289 --repo "$SOURCE" \
+              -p pinned.tar.gz -D "$RUNNER_TEMP"
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Private checkout and download exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Verify and stage pinned dependencies
+        env:
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/source"
+          set +e
+          (
+            set -e
+            digest=$(cut -d' ' -f1 tools/online/deps.sha256)
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$(shasum -a 256 "$RUNNER_TEMP/pinned.tar.gz" | cut -d' ' -f1)" == "$digest" ]]
+            mkdir .online-deps
+            tar -xzf "$RUNNER_TEMP/pinned.tar.gz" -C .online-deps
+            cp "$APP_PATH/pubspec.release.yaml" "$APP_PATH/pubspec.yaml"
+            cp "$APP_PATH/pubspec.release.lock" "$APP_PATH/pubspec.lock"
+            cp tools/online/overrides.yaml "$APP_PATH/pubspec_overrides.yaml"
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Private dependency staging exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Resolve packages and execute iOS simulator checks
+        env:
+          APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/source"
+          sdk=$(dirname "$(dirname "$(realpath "$(command -v flutter)")")")
+          clean_env=(
+            /usr/bin/env -i
+            "PATH=$sdk/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            "HOME=$HOME"
+            "TMPDIR=$RUNNER_TEMP/"
+            LANG=en_US.UTF-8
+            "PUB_CACHE=$RUNNER_TEMP/private-pub"
+            "APP_PATH=$APP_PATH"
+            CI=true GIT_TERMINAL_PROMPT=0 COCOAPODS_DISABLE_STATS=true
+            FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
+          )
+          status=0
+          (
+            cd "$APP_PATH" &&
+            "${clean_env[@]}" flutter --no-version-check pub get --no-example
+          ) >/dev/null 2>&1 || status=$?
+          printf 'Private package resolution exit: %d\n' "$status"
+          [[ "$status" == 0 ]] || exit "$status"
+          "${clean_env[@]}" flutter --no-version-check precache --ios >/dev/null 2>&1 || exit 10
+          profile='(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))'
+          "${clean_env[@]}" /usr/bin/sandbox-exec -p "$profile" /bin/bash tools/ci/ios_audit_simulator.sh >/dev/null 2>&1 || status=$?
+          printf 'iOS simulator check exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Clean private files
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" \
+            "$RUNNER_TEMP/pinned.tar.gz" >/dev/null 2>&1
