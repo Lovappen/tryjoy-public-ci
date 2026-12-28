@@ -2,30 +2,35 @@ name: Arena gallery publication check
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Verify a publication bundle or smoke-test deployed Scene comparison
+        type: choice
+        options: [publication, live-scene]
+        default: publication
       dashboard_sha:
         description: Reviewed public dashboard commit (40 characters)
-        required: true
+        required: false
         type: string
       source_sha:
         description: Captured PocketFun commit (40 characters)
-        required: true
+        required: false
         type: string
       capture_run_id:
         description: Completed full gallery run ID
-        required: true
+        required: false
         type: string
       capture_attempt:
         description: Successful full gallery run attempt
-        required: true
+        required: false
         type: string
       capture_sha256:
         description: Reviewed full gallery ZIP SHA-256 (64 lowercase hex characters)
-        required: true
+        required: false
         type: string
 permissions: {}
 jobs:
   check:
-    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
+    if: inputs.mode != 'live-scene' && github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -212,3 +217,43 @@ jobs:
       - name: Remove the runner-local validation copy
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/arena-gallery-check" >/dev/null 2>&1
+  live-scene:
+    if: inputs.mode == 'live-scene' && github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify deployed Scene video comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/arena-live-scene.XXXXXXXX")"
+          trap 'rm -rf -- "$root"' EXIT
+          (npm install --prefix "$root" --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright@1.57.0 &&
+            "$root/node_modules/.bin/playwright" install chromium) >/dev/null 2>&1 ||
+            { echo 'Live Scene browser setup failed (170)'; exit 170; }
+          smoke=(node scripts/smoke-arena-scene-live.mjs "$root/node_modules/playwright/index.mjs")
+          status=0
+          timeout 90s "${smoke[@]}" >/dev/null 2>&1 || status=$?
+          if ((status == 87)); then
+            (curl -fsSL --retry 2 --max-time 150 --max-filesize 314572800 \
+              https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-linux64.zip -o "$root/chrome.zip" &&
+              unzip -q "$root/chrome.zip" -d "$root") >/dev/null 2>&1 ||
+              { echo 'Live Scene browser fallback failed (178)'; exit 178; }
+            status=0
+            ARENA_CHROME_EXECUTABLE="$root/chrome-linux64/chrome" timeout 90s "${smoke[@]}" >/dev/null 2>&1 || status=$?
+          fi
+          if ((status != 0)); then
+            if ((status < 171 || status > 177)); then status=179; fi
+            printf 'Live Scene browser check failed (%s)\n' "$status"
+            exit "$status"
+          fi

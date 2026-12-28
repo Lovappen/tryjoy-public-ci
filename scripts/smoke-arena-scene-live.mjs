@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const url = "https://lovappen.github.io/PocketFun-public-ci/games/arena-3d/?action=luna-s4-0&compare=scene#arena-action-gallery";
+const origin = new URL(url).origin;
+let phase = 171;
+let browser;
+try {
+  const { chromium } = await import(pathToFileURL(process.argv[2]));
+  browser = await chromium.launch({ executablePath: process.env.ARENA_CHROME_EXECUTABLE || undefined });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: "block" });
+  await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  phase = 172;
+  const response = await page.goto(url, { waitUntil: "domcontentloaded" });
+  assert.ok(response?.ok() && page.url() === url);
+  const dialog = page.getByRole("dialog");
+  const pair = dialog.locator(".arena-scene-pair");
+  await pair.waitFor({ state: "visible" });
+  assert.equal(await pair.locator("video").count(), 2);
+
+  phase = 173;
+  const avc = await page.evaluate(() => document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"'));
+  if (!avc && !process.env.ARENA_CHROME_EXECUTABLE) {
+    phase = 87;
+    throw new Error();
+  }
+  const focus = pair.getByRole("button", { name: "循环 2.33–3.00 秒", exact: true });
+  await focus.click();
+  await page.waitForFunction(() => {
+    const videos = [...document.querySelectorAll(".arena-scene-pair video")];
+    return videos.length === 2 && videos.every(video => Math.abs(video.duration - 8) <= 1 / 12);
+  });
+
+  phase = 174;
+  await page.waitForFunction(() => {
+    const [a, b] = document.querySelectorAll(".arena-scene-pair video");
+    return !a.paused && !b.paused && a.currentTime >= 2.50 && a.currentTime <= 3.09 &&
+      b.currentTime >= 2.50 && b.currentTime <= 3.09 && Math.abs(a.currentTime - b.currentTime) <= 1 / 12;
+  });
+  phase = 175;
+  await pair.getByRole("button", { name: "暂停对照", exact: true }).click();
+  await page.waitForFunction(() => [...document.querySelectorAll(".arena-scene-pair video")].every(video => video.paused));
+
+  phase = 176;
+  await dialog.getByRole("button", { name: "播放短视频", exact: true }).click();
+  await pair.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => {
+    const ordinary = document.querySelector(".arena-gallery-dialog-media > video");
+    const pair = [...document.querySelectorAll(".arena-scene-pair video")];
+    return ordinary && !ordinary.hidden && !ordinary.paused && ordinary.currentTime > 0 &&
+      pair.length === 2 && pair.every(video => video.paused && !video.hasAttribute("src"));
+  });
+  phase = 177;
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.ok(!new URL(page.url()).searchParams.has("action") && !new URL(page.url()).searchParams.has("compare"));
+} catch {
+  process.exitCode = phase;
+} finally {
+  try { await browser?.close(); } catch { process.exitCode ||= 171; }
+}
