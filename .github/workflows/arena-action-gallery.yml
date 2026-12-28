@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene, scene-android, wgpu, wgpu-web, wgpu-full, wgpu-bench]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, scene, scene-android, wgpu, wgpu-web, wgpu-full, wgpu-bench]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -207,7 +207,7 @@ jobs:
             exit "$status"
           fi
       - name: Compare posed source meshes with WebGL
-        if: inputs.mode == 'parity' || inputs.mode == 'parity-full'
+        if: inputs.mode == 'parity' || inputs.mode == 'parity-full' || inputs.mode == 'motion'
         env:
           MODE: ${{ inputs.mode }}
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
@@ -223,6 +223,7 @@ jobs:
               { echo 'WebGL reference preparation failed (51)'; exit 51; }
           args=()
           if [[ "$MODE" == parity-full ]]; then args+=(--full); fi
+          if [[ "$MODE" == motion ]]; then args+=(--luna-s4-motion); fi
           status=0
           node games/arena/scripts/check-web-source-parity.mjs "${args[@]}" >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
@@ -347,8 +348,8 @@ jobs:
           status=0
           timeout --kill-after=10s 1200s node games/arena/scripts/bench-retained-readback.mjs >/dev/null 2>&1 || status=$?
           if ((status != 0)); then
-            if ((status == 124 || status == 137)); then status=226
-            elif ((status < 200 || status > 225)); then status=201
+            if ((status == 124 || status == 137)); then status=227
+            elif ((status < 200 || status > 226)); then status=201
             fi
             printf 'Software renderer readback check failed (%s)\n' "$status"
             exit "$status"
