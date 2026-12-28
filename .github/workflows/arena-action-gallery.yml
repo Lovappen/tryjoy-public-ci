@@ -7,9 +7,9 @@ on:
         required: true
         type: string
       mode:
-        description: Capture the pilot or full gallery, or check mesh integrity
+        description: Capture the gallery, verify original models against Web, or probe Flutter Scene on iOS
         type: choice
-        options: [pilot, full, mesh, mesh-full]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, scene]
         default: pilot
       allow_reviewed_footwear_head:
         description: Confirm review of the current signed Arena footwear branch head
@@ -19,8 +19,8 @@ permissions: {}
 jobs:
   capture:
     if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: ${{ inputs.mode == 'scene' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ inputs.mode == 'scene' && 30 || 120 }}
     permissions:
       contents: read
     defaults:
@@ -70,7 +70,7 @@ jobs:
             rm -rf .git
           ) >/dev/null 2>&1
       - name: Fetch approved full asset snapshot
-        if: inputs.mode == 'full' || inputs.mode == 'mesh-full'
+        if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full'
         env:
           REPO: ${{ secrets.GUEST_ASSET_REPOSITORY }}
           SHA: ${{ secrets.GUEST_ASSET_SHA }}
@@ -97,6 +97,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/arena-input.zip"
           ) >/dev/null 2>&1
       - name: Prepare media tools and pinned PNG codec
+        if: inputs.mode != 'scene'
         env:
           MODE: ${{ inputs.mode }}
         run: |
@@ -135,7 +136,7 @@ jobs:
             rm -- "$archive" "$png/members"
           ) >/dev/null 2>&1
       - name: Import approved assets
-        if: inputs.mode == 'full' || inputs.mode == 'mesh-full'
+        if: inputs.mode == 'full' || inputs.mode == 'mesh-full' || inputs.mode == 'parity-full'
         run: |
           set -euo pipefail
           unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
@@ -156,6 +157,51 @@ jobs:
           if ((status != 0)); then
             if ((status < 101 || status > 145)); then status=50; fi
             printf 'Arena mesh check failed (%s)\n' "$status"
+            exit "$status"
+          fi
+      - name: Compare posed source meshes with WebGL
+        if: inputs.mode == 'parity' || inputs.mode == 'parity-full'
+        env:
+          MODE: ${{ inputs.mode }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/arena-browsers
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          export ARENA_GALLERY_PNGJS="$RUNNER_TEMP/arena-pngjs/package"
+          cd "$RUNNER_TEMP/arena-source"
+          (cd games/arena/web &&
+            npm ci --ignore-scripts --no-audit --no-fund &&
+            node_modules/.bin/playwright install chromium) >/dev/null 2>&1 ||
+              { echo 'WebGL reference preparation failed (51)'; exit 51; }
+          args=()
+          if [[ "$MODE" == parity-full ]]; then args+=(--full); fi
+          status=0
+          node games/arena/scripts/check-web-source-parity.mjs "${args[@]}" >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 151 || status > 190)); then status=52; fi
+            printf 'WebGL comparison failed (%s)\n' "$status"
+            exit "$status"
+          fi
+      - name: Set up Flutter for the isolated Scene probe
+        if: inputs.mode == 'scene'
+        uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: false
+      - name: Verify the original GLB in an isolated Flutter Scene simulator
+        if: inputs.mode == 'scene'
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          cd "$RUNNER_TEMP/arena-source"
+          status=0
+          bash scripts/arena-scene-probe/run.sh >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 101 || status > 160)); then status=53; fi
+            printf 'Flutter Scene simulator check failed (%s)\n' "$status"
             exit "$status"
           fi
       - name: Capture action screenshots and silent video
@@ -222,7 +268,7 @@ jobs:
           set -euo pipefail
           trap 'echo "Runner-local cleanup failed (50)"; exit 50' ERR
           (
-            paths=("$RUNNER_TEMP"/arena-{source,input,input.zip,gallery,review,pngjs})
+            paths=("$RUNNER_TEMP"/arena-{source,input,input.zip,gallery,review,pngjs,browsers})
             for path in "${paths[@]}"; do
               if [[ -d "$path" && ! -L "$path" ]]; then
                 # Fix directory modes in pre-order before visiting their children.
