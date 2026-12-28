@@ -49,6 +49,18 @@ function assertChanged(previous, current) {
   assert.ok(changed > previous.width * previous.height * 0.0075);
 }
 
+function assertRestored(previous, current) {
+  assert.equal(previous.width, current.width);
+  assert.equal(previous.height, current.height);
+  const { data: a } = previous;
+  const { data: b } = current;
+  let changed = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    if (Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2])) > 8) changed += 1;
+  }
+  assert.ok(changed <= previous.width * previous.height * 0.001);
+}
+
 try {
   const { chromium } = await import(pathToFileURL(process.argv[2]));
   const { PNG } = require(process.argv[3]);
@@ -251,14 +263,63 @@ try {
   assert.equal(await sourceA.getAttribute("aria-pressed"), "true");
   const restored = await snapshot();
   assertChanged(afterImport, restored);
+  assertRestored(beforeImport, restored);
   await sourceB.click();
   assert.equal(await readTime(), originalTime);
   phase = 237;
-  const [download] = await Promise.all([
-    page.waitForEvent("download"), button("下载动画 JSON").click(),
-  ]);
-  assert.ok(download.url().startsWith("blob:") && download.suggestedFilename().endsWith(".json"));
-  await download.cancel();
+  const download = button("下载动画 JSON");
+  await download.waitFor({ state: "visible" });
+  assert.ok(await download.isEnabled());
+  assert.ok(await download.evaluate(async control => {
+    const createObjectURL = URL.createObjectURL;
+    let blob;
+    let blobUrl;
+    let requestedDownload = false;
+    function catchDownload(event) {
+      const anchor = event.target.closest("a[download]");
+      if (!anchor) return;
+      event.preventDefault();
+      requestedDownload = anchor.href === blobUrl && anchor.download === "Luna-4-default.json";
+    }
+    URL.createObjectURL = data => {
+      blob = data;
+      blobUrl = createObjectURL.call(URL, data);
+      return blobUrl;
+    };
+    document.addEventListener("click", catchDownload, true);
+    try {
+      control.click();
+      if (!requestedDownload || !(blob instanceof Blob) || blob.type !== "application/json"
+        || blob.size === 0 || blob.size > 64 * 1024 * 1024 || !blobUrl?.startsWith(`blob:${location.origin}/`)) return false;
+      const motion = JSON.parse(await blob.text());
+      if (motion?.name !== "Luna-4-default" || motion.duration !== 8
+        || !Array.isArray(motion.tracks) || motion.tracks.length !== 1047) return false;
+      const paths = new Map([["rotation", 4], ["translation", 3], ["scale", 3]]);
+      const bindings = new Set();
+      const kinds = new Set();
+      let hasTangent = false;
+      for (const { nodePath, path, times, values, interpolation } of motion.tracks) {
+        const size = paths.get(path);
+        const binding = path + ":" + nodePath;
+        if (!size || typeof nodePath !== "string" || !nodePath || bindings.has(binding)
+          || interpolation !== "CUBICSPLINE" || !Array.isArray(times) || times.length < 2
+          || times[0] !== 0 || times.at(-1) !== 8
+          || !times.every((time, index) => Number.isFinite(time) && (index === 0 || time > times[index - 1]))
+          || !Array.isArray(values) || values.length !== times.length * size * 3
+          || !values.every(Number.isFinite)) return false;
+        bindings.add(binding);
+        kinds.add(path);
+        for (let i = 0; !hasTangent && i < values.length; i++) {
+          if (Math.floor(i / size) % 3 !== 1 && values[i] !== 0) hasTangent = true;
+        }
+      }
+      return kinds.size === paths.size && hasTangent;
+    } finally {
+      document.removeEventListener("click", catchDownload, true);
+      URL.createObjectURL = createObjectURL;
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    }
+  }));
   phase = 232;
   await button("关闭").click();
   await dialog.waitFor({ state: "hidden" });
