@@ -52,10 +52,16 @@ try {
     return ordinary && !ordinary.hidden && !ordinary.paused && ordinary.currentTime > 0 &&
       pair.length === 2 && pair.every(video => video.paused && !video.hasAttribute("src"));
   });
-  phase = 177;
-  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.waitForURL(current =>
+    current.searchParams.get("action") === "luna-s4-0" && !current.searchParams.has("compare"));
+  await dialog.locator("form[method=dialog]").getByRole("button", { name: "关闭", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
-  assert.ok(!new URL(page.url()).searchParams.has("action") && !new URL(page.url()).searchParams.has("compare"));
+
+  phase = 177;
+  const expected = new URL(url);
+  expected.searchParams.delete("action");
+  expected.searchParams.delete("compare");
+  await page.waitForURL(expected.href);
 } catch {
   process.exitCode = phase;
 } finally {
