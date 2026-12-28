@@ -1,0 +1,143 @@
+name: Offline application stream handoff
+on:
+  workflow_dispatch:
+permissions: {}
+env:
+  SOURCE_SHA: '1baf140120e07adbad002f0467d0213e0a8f6423'
+  SOURCE_TREE: '8b86815668dc6294f0ed2b6a03148198b193422a'
+  PREVIOUS_DIGEST: 'sha256:4c58946fae77c514fa5c89076ded500f36187f6d800f9f51981eca0a85bc9b92'
+  CANDIDATE_DIGEST: 'sha256:b8225f74b8ad5543c9b2817d0eb94e9aa481f9149881d211cbc273dc4bb506a4'
+jobs:
+  handoff:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare pinned offline fixtures
+        env:
+          SOURCE_NAME: ${{ secrets.OFFLINE_STREAM_SOURCE_NAME }}
+          SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          DEBUG_RUN: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && -z "${DEBUG_RUN}${ACTIONS_STEP_DEBUG:-}${ACTIONS_RUNNER_DEBUG:-}" ]]
+          [[ "$CANDIDATE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ && "$CANDIDATE_DIGEST" != "$PREVIOUS_DIGEST" ]]
+          w="$RUNNER_TEMP/offline-stream"
+          mkdir -p "$w/fixture"
+          trap 'rm -rf -- "$w/source"' EXIT
+          if ! (
+            set -e
+            [[ -n "$SOURCE_TOKEN" ]] &&
+            [[ "$SOURCE_NAME" =~ ^[a-zA-Z0-9._-]+$ ]] &&
+            export GIT_ASKPASS="$w/askpass" GIT_TERMINAL_PROMPT=0 &&
+            printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) echo x-access-token;; *Password*) printf "%s\\n" "$SOURCE_TOKEN";; *) exit 1;; esac' >"$GIT_ASKPASS" &&
+            chmod 700 "$GIT_ASKPASS" &&
+            git init -q --bare "$w/source" &&
+            cd "$w/source" &&
+            timeout -k 5s 120s git -c credential.helper= -c http.followRedirects=false \
+              fetch --quiet --depth=1 --no-tags "https://github.com/Lovappen/$SOURCE_NAME.git" "$SOURCE_SHA" &&
+            unset SOURCE_TOKEN &&
+            [[ "$(git rev-parse FETCH_HEAD)" == "$SOURCE_SHA" && "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$SOURCE_TREE" ]] &&
+            for f in DrainApp.java drain.py; do
+              path="tools/chat-budget/drain-app/$f"
+              [[ "$(git ls-tree FETCH_HEAD -- "$path")" =~ ^100(644|755)[[:space:]]blob[[:space:]] ]] || exit 1
+              git show "FETCH_HEAD:$path" >"$w/fixture/$f" || exit 1
+              [[ -s "$w/fixture/$f" ]] || exit 1
+            done
+          ) >/dev/null 2>&1; then
+            echo 'FAIL: fixture extraction'; exit 1
+          fi
+      - name: Extract both application archives without running image entrypoints
+        env:
+          ARCHIVE: ${{ secrets.OFFLINE_STREAM_ARCHIVE }}
+          REPOSITORY: ${{ vars.CHATBOT_TEST_IMAGE_REPOSITORY }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          w="$RUNNER_TEMP/offline-stream"
+          export DOCKER_CONFIG="$(mktemp -d)"
+          cid=''
+          cleanup() {
+            rm -rf -- "$DOCKER_CONFIG"
+            if [[ -n "$cid" ]]; then docker rm -fv "$cid" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          exec 3>&1 >/dev/null 2>&1
+          [[ "$REPOSITORY" =~ ^ccr\.ccs\.tencentyun\.com/[a-z0-9-]+/[a-z0-9-]+$ ]]
+          [[ "$ARCHIVE" =~ ^/home/webapps/[A-Za-z0-9_-]+/[A-Za-z0-9._-]+\.jar$ ]]
+          # Only the registry token service sees the existing credential. Docker receives a repository pull grant.
+          python3 - <<'PY'
+          import base64, json, os, pathlib, urllib.parse, urllib.request
+          host = "ccr.ccs.tencentyun.com"
+          repo = os.environ["REPOSITORY"].split("/", 1)[1]
+          query = urllib.parse.urlencode({"service":"token-service","scope":"repository:"+repo+":pull"})
+          req = urllib.request.Request("https://"+host+"/service/token?"+query)
+          key = os.environ["REGISTRY_USER"]+":"+os.environ["REGISTRY_TOKEN"]
+          req.add_unredirected_header("Authorization","Basic "+base64.b64encode(key.encode()).decode())
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args): return None
+          with urllib.request.build_opener(NoRedirect).open(req,timeout=30) as reply:
+              token = json.load(reply)["token"]
+          claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1]+"==="))
+          grants = claims["access"]
+          if len(grants)!=1 or grants[0].get("type")!="repository" or grants[0].get("name")!=repo or grants[0].get("actions")!=["pull"]:
+              raise SystemExit(1)
+          pathlib.Path(os.environ["DOCKER_CONFIG"],"config.json").write_text(json.dumps({"auths":{host:{"registrytoken":token}}}))
+          PY
+          unset REGISTRY_TOKEN REGISTRY_USER
+          echo 'PASS: pull scope' >&3
+          for side in old new; do
+            digest="$PREVIOUS_DIGEST"
+            if [[ "$side" == new ]]; then digest="$CANDIDATE_DIGEST"; fi
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            ref="$REPOSITORY@$digest"
+            pull="$ref"
+            timeout -k 5s 360s docker pull --platform linux/amd64 "$pull"
+            docker image inspect "$pull" --format '{{json .RepoDigests}}' | jq -e --arg ref "$ref" 'index($ref)!=null'
+            cid=$(docker create --network none "$ref")
+            docker cp "$cid:$ARCHIVE" "$w/$side.jar"
+            docker rm -fv "$cid"
+            cid=''
+            [[ -f "$w/$side.jar" && ! -L "$w/$side.jar" ]]
+            mkdir "$w/$side"
+            unzip -qq "$w/$side.jar" 'BOOT-INF/classes/*' 'BOOT-INF/lib/*.jar' -d "$w/$side"
+            [[ -d "$w/$side/BOOT-INF/classes" && -d "$w/$side/BOOT-INF/lib" ]]
+            echo "PASS: $side archive" >&3
+          done
+      - name: Run isolated two-version streaming handoff and rollback
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/offline-stream"
+          jdk="${JAVA_HOME_8_X64:?}"
+          [[ -x "$jdk/bin/javac" ]]
+          fixture=docker.io/library/python@sha256:fbf2c61c22a913e496b04e7cba07834d2b927f92970b5d2b68fdb1f648773474
+          timeout 3m docker pull "$fixture" >/dev/null 2>&1
+          status=0
+          timeout -k 10s 6m docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges=true --pids-limit 768 --memory 5g --cpus 2 \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,exec,size=768m,mode=1777 -w /tmp \
+            -v "$jdk:/jdk:ro" -v "$w/fixture:/fixture:ro" -v "$w/old:/old:ro" -v "$w/new:/new:ro" \
+            -e PATH=/jdk/bin:/usr/local/bin:/usr/bin:/bin -e HOME=/tmp \
+            -e RUNNER_ENVIRONMENT=github-hosted -e GITHUB_ACTIONS=true \
+            -e JAVA_TOOL_OPTIONS="-Xmx512m -XX:ActiveProcessorCount=2 -Djava.io.tmpdir=/tmp" \
+            "$fixture" python3 -I -B /fixture/drain.py >"$w/result" 2>"$w/diagnostics" || status=$?
+          if (( status != 0 )); then
+            grep -Exm1 'FAIL DRAIN [A-Z0-9_]{1,88}' "$w/result" || echo "FAIL: isolated job exit=$status"
+            exit 1
+          fi
+          grep -Fx 'PASS DRAIN old=2 candidate=2 rollback=2 terminal=6 upstream_posts=6 graceful=4' "$w/result"
+      - name: Clean isolated workspace
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/offline-stream"
