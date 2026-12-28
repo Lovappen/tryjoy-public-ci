@@ -62,9 +62,18 @@ jobs:
             emulator_uid=$(id -u android-audit)
             sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$emulator_uid" -j REJECT
             sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$emulator_uid" -j REJECT
+            for firewall in iptables ip6tables; do
+              for protocol in udp tcp; do
+                sudo "$firewall" -I OUTPUT 1 -o lo -p "$protocol" --dport 53 \
+                  -m owner --uid-owner "$emulator_uid" -j REJECT
+              done
+            done
 
             run_as_emulator=(sudo -u android-audit -H /usr/bin/env
               "ANDROID_HOME=$ANDROID_HOME" "JAVA_HOME=$JAVA_HOME" "PATH=$PATH")
+            export HOME="$RUNNER_TEMP/android-audit-adb"
+            install -d -m 700 "$HOME/.android"
+            adb keygen "$HOME/.android/adbkey"
             adb start-server
             sudo install -d -m 700 -o android-audit -g android-audit /home/android-audit/.android
             sudo install -m 600 -o android-audit -g android-audit "$HOME/.android/adbkey.pub" /home/android-audit/.android/adbkey.pub
@@ -78,6 +87,41 @@ jobs:
           status=$?
           set -e
           printf 'Android SDK and emulator exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Prebuild public Flutter shell
+        run: |
+          set -euo pipefail
+          umask 077
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export PUB_CACHE="$RUNNER_TEMP/android-audit-public-pub"
+          export GRADLE_USER_HOME="$RUNNER_TEMP/android-audit-public-gradle"
+          export FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
+          shell="$RUNNER_TEMP/android_audit_shell"
+          set +e
+          (
+            set -e
+            flutter --no-version-check create --platforms=android --org com.tryfun.ci --no-pub "$shell"
+            cd "$shell"
+            cat > pubspec.yaml <<'YAML'
+          name: android_audit_shell
+          publish_to: none
+          version: 1.0.0+1
+          environment:
+            sdk: ^3.9.0
+          dependencies:
+            flutter:
+              sdk: flutter
+          flutter:
+            uses-material-design: true
+          YAML
+            flutter --no-version-check pub get
+            flutter --no-version-check build apk --debug --no-pub --target-platform android-x64
+          ) >/dev/null 2>&1
+          status=$?
+          set -e
+          printf 'Public Android shell build exit: %d\n' "$status"
           exit "$status"
 
       - name: Fetch exact private revision and pinned dependencies
@@ -135,7 +179,7 @@ jobs:
           printf 'Private dependency staging exit: %d\n' "$status"
           exit "$status"
 
-      - name: Resolve packages and execute Android simulator checks
+      - name: Resolve packages and compile the private Android APK offline
         env:
           APP_PATH: ${{ vars.ISOLATED_DART_APP_PATH }}
         run: |
@@ -150,8 +194,8 @@ jobs:
             "HOME=$RUNNER_TEMP/android-audit-home"
             "JAVA_HOME=$JAVA_HOME_17_X64"
             "ANDROID_HOME=$ANDROID_HOME"
-            "ANDROID_SERIAL=emulator-5554"
-            "GRADLE_USER_HOME=$RUNNER_TEMP/android-audit-home/.gradle"
+            "ANDROID_AUDIT_SHELL=$RUNNER_TEMP/android_audit_shell"
+            "ANDROID_AUDIT_APK=$RUNNER_TEMP/android-audit.apk"
             "TMPDIR=$RUNNER_TEMP/"
             LANG=en_US.UTF-8
             "PUB_CACHE=$RUNNER_TEMP/private-pub"
@@ -166,13 +210,51 @@ jobs:
           ) >/dev/null 2>&1 || status=$?
           printf 'Private package resolution exit: %d\n' "$status"
           [[ "$status" == 0 ]] || exit "$status"
-          "${clean_env[@]}" /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
-          printf 'Android simulator check exit: %d\n' "$status"
+          sudo --non-interactive /usr/bin/unshare --net -- /usr/bin/setpriv \
+            --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs \
+            "${clean_env[@]}" /bin/bash tools/ci/android_audit_simulator.sh >/dev/null 2>&1 || status=$?
+          printf 'Private Android APK build exit: %d\n' "$status"
+          exit "$status"
+
+      - name: Install APK and read Android runtime status
+        run: |
+          set -euo pipefail
+          umask 077
+          export HOME="$RUNNER_TEMP/android-audit-adb"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          serial=emulator-5554
+          app_id=com.tryfun.ci.android_audit_shell
+          status=0
+          (
+            "$adb" -s "$serial" install "$RUNNER_TEMP/android-audit.apk" || exit 21
+            "$adb" -s "$serial" shell am start -W -n "$app_id/.MainActivity" >"$RUNNER_TEMP/android-audit-launch" || exit 22
+            grep -q '^Status: ok' "$RUNNER_TEMP/android-audit-launch" || exit 22
+            for ((attempt=0; attempt<60; attempt++)); do
+              pid=$("$adb" -s "$serial" shell pidof -s "$app_id" | tr -d '\r') || true
+              if [[ "$pid" =~ ^[0-9]+$ ]]; then
+                "$adb" -s "$serial" logcat -d --pid="$pid" -v raw 'flutter:I' '*:S' >"$RUNNER_TEMP/android-audit-runtime" || exit 34
+                runtime_status=$(sed -nE 's/^DLC_ANDROID_AUDIT:(0|4[0-9]|5[0-3])$/\1/p' "$RUNNER_TEMP/android-audit-runtime" | tail -n 1)
+                case "$runtime_status" in
+                  0) exit 0 ;;
+                  4[0-9]|5[0-3]) exit "$runtime_status" ;;
+                esac
+              fi
+              sleep 1
+            done
+            exit 24
+          ) >/dev/null 2>&1 || status=$?
+          printf 'Android simulator runtime exit: %d\n' "$status"
           exit "$status"
 
       - name: Clean emulator and private files
         if: always()
         run: |
+          export HOME="$RUNNER_TEMP/android-audit-adb"
+          "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 uninstall com.tryfun.ci.android_audit_shell >/dev/null 2>&1 || true
+          "$ANDROID_HOME/platform-tools/adb" kill-server >/dev/null 2>&1 || true
           sudo pkill -u android-audit >/dev/null 2>&1 || true
+          sudo userdel --remove android-audit >/dev/null 2>&1 || true
           rm -rf -- "$RUNNER_TEMP/android-audit-home" "$RUNNER_TEMP/source" "$RUNNER_TEMP/private-pub" \
-            "$RUNNER_TEMP/pinned.tar.gz" >/dev/null 2>&1
+            "$RUNNER_TEMP/pinned.tar.gz" "$RUNNER_TEMP/android-audit.apk" "$RUNNER_TEMP/android_audit_shell" \
+            "$RUNNER_TEMP/android-audit-adb" "$RUNNER_TEMP/android-audit-launch" "$RUNNER_TEMP/android-audit-runtime" \
+            "$RUNNER_TEMP/android-audit-public-pub" "$RUNNER_TEMP/android-audit-public-gradle" >/dev/null 2>&1
