@@ -219,48 +219,66 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          [[ -z "$DEBUG" && "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$TOKEN" ]]
+          [[ -z "$DEBUG" && "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && -n "$TOKEN" ]] || exit 1
+          [[ "$ABLATE_STRAIN" != true || "$UNITY_MOTION_PILOT" == true ]] || exit 1
           stage_root="$RUNNER_TEMP"
           if [[ "${RUNNER_OS:-}" == Windows ]]; then
-            stage_root="$(cygpath -u "$stage_root")"
+            stage_root="$(cygpath -u "$stage_root")" || exit 1
           fi
           src_dir="$stage_root/arena-source"
-          rm -rf -- "$src_dir"
-          mkdir -p "$src_dir"
-          cd "$src_dir"
+          rm -rf -- "$src_dir" || exit 1
+          mkdir -p "$src_dir" || exit 1
+          cd "$src_dir" || exit 1
           (
+            signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
+            if [[ "$UNITY_MOTION_PILOT" == true || "$INCLUDE_ASSETS" == true ]]; then
+              [[ "$REPO" == Lovappen/PocketFun ]] || exit 1
+              private="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" || exit 1
+              [[ "$private" == true ]] || exit 1
+            fi
             if [[ "$UNITY_MOTION_PILOT" == true ]]; then
-              [[ "$REPO" == Lovappen/PocketFun ]]
-              [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
               pilot_ref=test/arena-sdk-motion
               if [[ "$ABLATE_STRAIN" == true ]]; then
                 pilot_ref=test/arena-sdk-retained
               fi
-              motion="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/$pilot_ref" --jq '.object.sha')"
-              [[ "$SHA" == "$motion" ]]
-              signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
-              [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
+              motion="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/$pilot_ref" --jq '.object.sha')" || exit 1
+              [[ "$SHA" == "$motion" ]] || exit 1
+              signed="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" || exit 1
+              [[ "$signed" == true ]] || exit 1
             elif [[ "$INCLUDE_ASSETS" == true ]]; then
-              [[ "$REPO" == Lovappen/PocketFun ]]
-              [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private')" == true ]]
-              status="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/compare/$SHA...main" --jq '.status')"
+              status="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/compare/$SHA...main" --jq '.status')" || exit 1
               if [[ "$status" != ahead && "$status" != identical ]]; then
-                retained="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-retained" --jq '.object.sha' 2>/dev/null || true)"
-                footwear="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/fix/arena-footwear-integrity" --jq '.object.sha' 2>/dev/null || true)"
-                [[ "$SHA" == "$retained" || "$SHA" == "$footwear" ]]
-                signed_by_owner='.commit.verification.verified and .author.login == "LincolnTryJoy" and .committer.login == "LincolnTryJoy"'
-                [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" == true ]]
+                retained="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/test/arena-sdk-retained" --jq '.object.sha')" || retained=''
+                footwear="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/git/ref/heads/fix/arena-footwear-integrity" --jq '.object.sha')" || footwear=''
+                [[ "$SHA" == "$retained" || "$SHA" == "$footwear" ]] || exit 1
+                signed="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/commits/$SHA" --jq "$signed_by_owner")" || exit 1
+                [[ "$signed" == true ]] || exit 1
               fi
             fi
-            git init -q
-            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')"
+            git init -q || exit 1
+            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')" || exit 1
             git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
               -c protocol.file.allow=never -c protocol.ext.allow=never \
-              fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA"
-            [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
-            git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
-            rm -rf .git
-          ) >/dev/null 2>&1
+              fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA" || exit 1
+            fetched="$(git rev-parse --verify FETCH_HEAD)" || exit 1
+            [[ "$fetched" == "$SHA" ]] || exit 1
+            git -c core.hooksPath=/dev/null checkout -q --detach "$fetched" || exit 1
+            checked_out="$(git rev-parse --verify HEAD)" || exit 1
+            [[ "$checked_out" == "$SHA" ]] || exit 1
+            rm -rf .git || exit 1
+          ) >/dev/null 2>&1 || exit 1
+
+      - name: Test native PAK interpolation
+        id: test_native_pak
+        if: inputs.unity_motion_pilot && steps.fetch_source.outcome == 'success'
+        run: |
+          set -euo pipefail
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          cd "$RUNNER_TEMP/arena-source"
+          node --test --test-reporter=tap --test-name-pattern='^native PAK animation ' games/arena/native-render.test.ts 2>/dev/null |
+            awk '/^ok [0-9]+ - native PAK animation / && !/# (SKIP|TODO)/ { passed++ }
+                 /^# pass [1-9][0-9]*$/ { total = $3 }
+                 END { exit !(passed > 0 && total == passed) }' || { echo 'Arena native sampling failed (68)'; exit 68; }
 
       - name: Import approved full Arena snapshot
         id: import_assets
@@ -348,6 +366,7 @@ jobs:
         if: >-
           matrix.platform != 'web' && !cancelled() &&
           steps.fetch_source.outcome == 'success' &&
+          (!inputs.unity_motion_pilot || steps.test_native_pak.outcome == 'success') &&
           (!inputs.include_assets || steps.import_assets.outcome == 'success')
         env:
           POCKET_ARENA_MATRIX_REPORT_PROBE: '1'
@@ -369,6 +388,7 @@ jobs:
         if: >-
           !cancelled() &&
           steps.fetch_source.outcome == 'success' &&
+          (!inputs.unity_motion_pilot || steps.test_native_pak.outcome == 'success') &&
           (matrix.platform == 'web' || steps.build_native.outcome == 'success')
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
