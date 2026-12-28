@@ -27,6 +27,10 @@ on:
         required: false
         default: '0.1.52'
         type: string
+      linux_runtime:
+        description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
+        type: string
+        required: false
       pocket_sdk_sha256:
         description: Expected SHA-256 hex digest of pocket-flutter-open-sdk-<version>.tar.gz
         required: false
@@ -132,6 +136,9 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         shell: bash
@@ -141,6 +148,30 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+
+      - name: Check out the pinned Linux runtime verifier
+        if: matrix.platform == 'linux' && inputs.linux_runtime != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 90f9e9945dbcd7325613bea67a57925462cba4de
+          path: arena-runtime-verifier
+          sparse-checkout: scripts/verify-pocket-linux-runtime.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify the official Linux runtime artifact
+        if: matrix.platform == 'linux' && inputs.linux_runtime != ''
+        env:
+          LINUX_RUNTIME: ${{ inputs.linux_runtime }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=0
+          timeout 120s python3 -I arena-runtime-verifier/scripts/verify-pocket-linux-runtime.py >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 71 || status > 76)); then status=77; fi
+            printf 'Official Linux runtime verification failed (%s)\n' "$status"
+            exit "$status"
+          fi
 
       - name: Fetch pinned source
         id: fetch_source
@@ -225,6 +256,7 @@ jobs:
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
           ARENA_SAVE_DIAGNOSTIC: ${{ inputs.save_screenshots && inputs.save_diagnostic }}
+          CUSTOM_LINUX_RUNTIME: ${{ matrix.platform == 'linux' && inputs.linux_runtime != '' }}
           POCKET_SDK_VERSION: ${{ inputs.pocket_sdk_version }}
           POCKET_FLUTTER_SHA256: ${{ inputs.pocket_sdk_sha256 }}
         run: |
@@ -242,7 +274,7 @@ jobs:
           cd "$stage_root/arena-source"
 
           ensure_pocket_vendor() {
-            if [[ -d vendor/pocket ]]; then
+            if [[ "$CUSTOM_LINUX_RUNTIME" != true && -d vendor/pocket ]]; then
               return 0
             fi
             local archive_name="pocket-flutter-open-sdk-${POCKET_SDK_VERSION}"
@@ -279,7 +311,17 @@ jobs:
           ' "$TARGET_PLATFORM")"
 
           status=0
-          if [[ -n "$npm_script" ]]; then
+          if [[ "$CUSTOM_LINUX_RUNTIME" == true ]]; then
+            (
+              [[ "$POCKET_SDK_VERSION" == 0.1.52 &&
+                 "$POCKET_FLUTTER_SHA256" == 6f60b8c7e5c7ac3b98324dce16b9bc3e5fd3df8e3d0f4c036bea0351746d9b93 ]] || exit 42
+              ensure_pocket_vendor
+              library=vendor/pocket/sdk/packages/pocket_flutter/linux/lib/libpocket_flutter.so
+              [[ -f "$library" && ! -L "$library" ]] || exit 43
+              install -m 0644 "$stage_root/arena-host/libpocket_flutter.so" "$library" || exit 43
+              bash scripts/ci-arena-linux.sh
+            ) >/dev/null 2>&1 || status=$?
+          elif [[ -n "$npm_script" ]]; then
             npm run "$npm_script" >/dev/null 2>&1 || status=$?
           elif [[ -f "scripts/prepare-arena-$TARGET_PLATFORM.sh" ]]; then
             bash "scripts/prepare-arena-$TARGET_PLATFORM.sh" >/dev/null 2>&1 || status=$?
@@ -573,4 +615,4 @@ jobs:
           if [[ "${RUNNER_OS:-}" == Windows ]]; then
             stage_root="$(cygpath -u "$stage_root")"
           fi
-          rm -rf -- source "$stage_root/arena-source" "$stage_root/arena-comparison" "$stage_root/input" "$stage_root/input.zip" "$stage_root"/arena-* "$stage_root"/pocket-* >/dev/null 2>&1 || true
+          rm -rf -- source arena-runtime-verifier "$stage_root/arena-source" "$stage_root/arena-comparison" "$stage_root/input" "$stage_root/input.zip" "$stage_root"/arena-* "$stage_root"/pocket-* >/dev/null 2>&1 || true
