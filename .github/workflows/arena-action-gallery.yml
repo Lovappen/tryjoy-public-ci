@@ -9,7 +9,7 @@ on:
       mode:
         description: Capture the gallery or verify original models in the live viewer, WebGL, ThreeRT or Flutter Scene
         type: choice
-        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, volume, scene, scene-android, scene-web, scene-bench, three-web, three-camera, three-curves, three-s4-curves, threert-s4, threert-curves, wgpu, wgpu-web, wgpu-full, wgpu-bench, viewer-live]
+        options: [pilot, full, mesh, mesh-full, parity, parity-full, motion, volume, chain, scene, scene-android, scene-web, scene-bench, three-web, three-camera, three-curves, three-s4-curves, threert-s4, threert-curves, wgpu, wgpu-web, wgpu-full, wgpu-bench, viewer-live]
         default: pilot
       linux_runtime:
         description: Reviewed Pocket Linux runtime run ID, artifact ID and SHA-256 separated by colons
@@ -144,7 +144,7 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$ASSET" > "$RUNNER_TEMP/arena-input.zip"
           ) >/dev/null 2>&1
       - name: Prepare media tools and pinned PNG codec
-        if: inputs.mode != 'scene' && inputs.mode != 'scene-android'
+        if: inputs.mode != 'scene' && inputs.mode != 'scene-android' && inputs.mode != 'chain'
         env:
           MODE: ${{ inputs.mode }}
         run: |
@@ -233,6 +233,26 @@ jobs:
             printf 'Arena mesh check failed (%s)\n' "$status"
             exit "$status"
           fi
+      - name: Check the Luna S4 rotation chain
+        if: inputs.mode == 'chain'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH
+          status=0
+          (
+            cd "$RUNNER_TEMP/arena-source" &&
+            export npm_config_cache="$RUNNER_TEMP/arena-source/.chain-npm-cache" &&
+            (cd games/arena/web && npm ci --ignore-scripts --no-audit --no-fund) &&
+            node games/arena/scripts/check-luna-chain.mjs
+          ) >/dev/null 2>&1 || status=$?
+          if ((status != 0)); then
+            if ((status < 180 || status > 189)); then status=180; fi
+            printf 'Luna S4 rotation chain check failed (%s)\n' "$status"
+            exit "$status"
+          fi
+          echo 'Luna S4 rotation chain check passed'
       - name: Compare posed source meshes with WebGL
         if: inputs.mode == 'parity' || inputs.mode == 'parity-full' || inputs.mode == 'motion' || inputs.mode == 'volume'
         env:
