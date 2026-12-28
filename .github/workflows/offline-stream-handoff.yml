@@ -1,18 +1,12 @@
 name: Offline application stream handoff
 on:
   workflow_dispatch:
-    inputs:
-      confirmed_digest:
-        description: Verified manifest digest from the bound transfer receipt
-        required: true
-        type: string
 permissions: {}
 env:
   SOURCE_SHA: '1baf140120e07adbad002f0467d0213e0a8f6423'
   SOURCE_TREE: '8b86815668dc6294f0ed2b6a03148198b193422a'
   PREVIOUS_DIGEST: 'sha256:4c58946fae77c514fa5c89076ded500f36187f6d800f9f51981eca0a85bc9b92'
-  CANDIDATE_TAG: 'mission-rev90-61826a57856513696a7456da223e12c646eab0b2-52263056221'
-  CANDIDATE_DIGEST: ${{ inputs.confirmed_digest }}
+  CANDIDATE_DIGEST: 'sha256:b8225f74b8ad5543c9b2817d0eb94e9aa481f9149881d211cbc273dc4bb506a4'
 jobs:
   handoff:
     if: >-
@@ -30,6 +24,7 @@ jobs:
     steps:
       - name: Prepare pinned offline fixtures
         env:
+          SOURCE_NAME: ${{ secrets.OFFLINE_STREAM_SOURCE_NAME }}
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           DEBUG_RUN: ${{ runner.debug }}
         run: |
@@ -43,14 +38,15 @@ jobs:
           if ! (
             set -e
             [[ -n "$SOURCE_TOKEN" ]] &&
-            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0) &&
-            unset SOURCE_TOKEN &&
+            [[ "$SOURCE_NAME" =~ ^[a-zA-Z0-9._-]+$ ]] &&
+            export GIT_ASKPASS="$w/askpass" GIT_TERMINAL_PROMPT=0 &&
+            printf '%s\n' '#!/bin/sh' 'case "$1" in *Username*) echo x-access-token;; *Password*) printf "%s\\n" "$SOURCE_TOKEN";; *) exit 1;; esac' >"$GIT_ASKPASS" &&
+            chmod 700 "$GIT_ASKPASS" &&
             git init -q --bare "$w/source" &&
             cd "$w/source" &&
             timeout -k 5s 120s git -c credential.helper= -c http.followRedirects=false \
-              -c http.extraHeader="Authorization: Basic $auth" fetch --quiet --depth=1 --no-tags \
-              https://github.com/Lovappen/tryfun-chatbot.git "$SOURCE_SHA" &&
-            unset auth &&
+              fetch --quiet --depth=1 --no-tags "https://github.com/Lovappen/$SOURCE_NAME.git" "$SOURCE_SHA" &&
+            unset SOURCE_TOKEN &&
             [[ "$(git rev-parse FETCH_HEAD)" == "$SOURCE_SHA" && "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$SOURCE_TREE" ]] &&
             for f in DrainApp.java drain.py; do
               path="tools/chat-budget/drain-app/$f"
@@ -63,6 +59,8 @@ jobs:
           fi
       - name: Extract both application archives without running image entrypoints
         env:
+          ARCHIVE: ${{ secrets.OFFLINE_STREAM_ARCHIVE }}
+          REPOSITORY: ${{ vars.CHATBOT_TEST_IMAGE_REPOSITORY }}
           REGISTRY_USER: ${{ vars.TCR_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
         run: |
@@ -77,19 +75,39 @@ jobs:
           }
           trap cleanup EXIT
           exec 3>&1 >/dev/null 2>&1
-          printf '%s\n' "$REGISTRY_TOKEN" | timeout 60s env -u REGISTRY_TOKEN docker login ccr.ccs.tencentyun.com -u "$REGISTRY_USER" --password-stdin
-          unset REGISTRY_TOKEN
+          [[ "$REPOSITORY" =~ ^ccr\.ccs\.tencentyun\.com/[a-z0-9-]+/[a-z0-9-]+$ ]]
+          [[ "$ARCHIVE" =~ ^/home/webapps/[A-Za-z0-9_-]+/[A-Za-z0-9._-]+\.jar$ ]]
+          # Only the registry token service sees the existing credential. Docker receives a repository pull grant.
+          python3 - <<'PY'
+          import base64, json, os, pathlib, urllib.parse, urllib.request
+          host = "ccr.ccs.tencentyun.com"
+          repo = os.environ["REPOSITORY"].split("/", 1)[1]
+          query = urllib.parse.urlencode({"service":"token-service","scope":"repository:"+repo+":pull"})
+          req = urllib.request.Request("https://"+host+"/service/token?"+query)
+          key = os.environ["REGISTRY_USER"]+":"+os.environ["REGISTRY_TOKEN"]
+          req.add_unredirected_header("Authorization","Basic "+base64.b64encode(key.encode()).decode())
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args): return None
+          with urllib.request.build_opener(NoRedirect).open(req,timeout=30) as reply:
+              token = json.load(reply)["token"]
+          claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1]+"==="))
+          grants = claims["access"]
+          if len(grants)!=1 or grants[0].get("type")!="repository" or grants[0].get("name")!=repo or grants[0].get("actions")!=["pull"]:
+              raise SystemExit(1)
+          pathlib.Path(os.environ["DOCKER_CONFIG"],"config.json").write_text(json.dumps({"auths":{host:{"registrytoken":token}}}))
+          PY
+          unset REGISTRY_TOKEN REGISTRY_USER
+          echo 'PASS: pull scope' >&3
           for side in old new; do
             digest="$PREVIOUS_DIGEST"
             if [[ "$side" == new ]]; then digest="$CANDIDATE_DIGEST"; fi
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            ref="ccr.ccs.tencentyun.com/tryjoy/meta-chatbot@$digest"
+            ref="$REPOSITORY@$digest"
             pull="$ref"
-            if [[ "$side" == new ]]; then pull="ccr.ccs.tencentyun.com/tryjoy/meta-chatbot:$CANDIDATE_TAG"; fi
             timeout -k 5s 360s docker pull --platform linux/amd64 "$pull"
             docker image inspect "$pull" --format '{{json .RepoDigests}}' | jq -e --arg ref "$ref" 'index($ref)!=null'
             cid=$(docker create --network none "$ref")
-            docker cp "$cid:/home/webapps/tryfun-chatbot-server/tryfun-chatbot-server-1.18.0-SNAPSHOT.jar" "$w/$side.jar"
+            docker cp "$cid:$ARCHIVE" "$w/$side.jar"
             docker rm -fv "$cid"
             cid=''
             [[ -f "$w/$side.jar" && ! -L "$w/$side.jar" ]]
