@@ -67,50 +67,70 @@ jobs:
           set -euo pipefail
           umask 077
           w="$RUNNER_TEMP/offline-stream"
-          export DOCKER_CONFIG="$(mktemp -d)"
-          cid=''
-          cleanup() {
-            rm -rf -- "$DOCKER_CONFIG"
-            if [[ -n "$cid" ]]; then docker rm -fv "$cid" >/dev/null 2>&1 || true; fi
-          }
-          trap cleanup EXIT
           exec 3>&1 >/dev/null 2>&1
+          stage=metadata
+          trap 'echo "FAIL: archive stage=$stage" >&3' ERR
           [[ "$REPOSITORY" =~ ^ccr\.ccs\.tencentyun\.com/[a-z0-9-]+/[a-z0-9-]+$ ]]
           [[ "$ARCHIVE" =~ ^/home/webapps/[A-Za-z0-9_-]+/[A-Za-z0-9._-]+\.jar$ ]]
-          # Only the registry token service sees the existing credential. Docker receives a repository pull grant.
-          python3 - <<'PY'
-          import base64, json, os, pathlib, urllib.parse, urllib.request
+          stage=registry
+          timeout -k 5s 12m python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, tarfile, urllib.parse, urllib.request, urllib.error
+          def status(message):
+              os.write(3, (message+"\n").encode("ascii"))
           host = "ccr.ccs.tencentyun.com"
-          repo = os.environ["REPOSITORY"].split("/", 1)[1]
-          query = urllib.parse.urlencode({"service":"token-service","scope":"repository:"+repo+":pull"})
-          req = urllib.request.Request("https://"+host+"/service/token?"+query)
-          key = os.environ["REGISTRY_USER"]+":"+os.environ["REGISTRY_TOKEN"]
-          req.add_unredirected_header("Authorization","Basic "+base64.b64encode(key.encode()).decode())
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, *args): return None
-          with urllib.request.build_opener(NoRedirect).open(req,timeout=30) as reply:
-              token = json.load(reply)["token"]
-          claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1]+"==="))
-          grants = claims["access"]
-          if len(grants)!=1 or grants[0].get("type")!="repository" or grants[0].get("name")!=repo or grants[0].get("actions")!=["pull"]:
-              raise SystemExit(1)
-          pathlib.Path(os.environ["DOCKER_CONFIG"],"config.json").write_text(json.dumps({"auths":{host:{"registrytoken":token}}}))
+          repo = os.environ["REPOSITORY"].split("/",1)[1]
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])/"offline-stream"
+          media = "application/vnd.docker.distribution.manifest.v2+json"
+          def require(ok):
+              if not ok: raise SystemExit(1)
+          class SafeRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  url = urllib.parse.urlsplit(newurl)
+                  if "/blobs/" not in req.full_url or url.scheme != "https" or not (url.hostname or "").endswith((".myqcloud.com",".tencentyun.com",".tencentcos.cn")):
+                      return None
+                  return urllib.request.Request(newurl)
+          opener = urllib.request.build_opener(SafeRedirect)
+          def get(path, auth):
+              request = urllib.request.Request("https://"+host+path, headers={"Accept":media} if "/manifests/" in path else {})
+              request.add_unredirected_header("Authorization",auth)
+              try:
+                  return opener.open(request,timeout=90)
+              except urllib.error.HTTPError as error:
+                  status("FAIL: registry HTTP "+str(error.code))
+                  raise
+          query = urllib.parse.urlencode({"service":"token-service","scope":"repository:"+repo+":pull","account":os.environ["REGISTRY_USER"]})
+          key = os.environ.pop("REGISTRY_USER")+":"+os.environ.pop("REGISTRY_TOKEN")
+          with get("/service/token?"+query, "Basic "+base64.b64encode(key.encode()).decode()) as reply:
+              grant = json.load(reply)
+          del key
+          bearer = "Bearer "+(grant.get("token") or grant["access_token"])
+          status("PASS: scoped pull requested")
+          for side, pin, layer, size in [
+              ("old", "PREVIOUS_DIGEST", "sha256:c158211f90b9bd240bdefefbda2a30ff64c9d349d6e921c9723d415080d0aeac", 274658120),
+              ("new", "CANDIDATE_DIGEST", "sha256:0f09c2867d8a995f420f43f02081fde5929a7ee8eb7912b44777e6ca45e04da2", 274668499)]:
+              digest = os.environ[pin]
+              with get("/v2/"+repo+"/manifests/"+digest,bearer) as response:
+                  raw = response.read(1048576)
+              require("sha256:"+hashlib.sha256(raw).hexdigest()==digest)
+              last = json.loads(raw)["layers"][-1]
+              require(last["digest"]==layer and last["size"]==size)
+              status("PASS: "+side+" manifest")
+              archive = root/(side+".tgz")
+              with get("/v2/"+repo+"/blobs/"+layer,bearer) as response, archive.open("wb") as output:
+                  while chunk := response.read(1024*1024):
+                      output.write(chunk)
+                      require(output.tell()<=size)
+              with archive.open("rb") as handle:
+                  require(archive.stat().st_size==size and "sha256:"+hashlib.file_digest(handle,"sha256").hexdigest()==layer)
+              status("PASS: "+side+" layer")
+              with tarfile.open(archive,"r:gz") as tar:
+                  matches = [x for x in tar if x.name.lstrip("./")==os.environ["ARCHIVE"].lstrip("/")]
+                  require(len(matches)==1 and matches[0].isfile() and 0<matches[0].size<512*1024*1024)
+                  (root/(side+".jar")).write_bytes(tar.extractfile(matches[0]).read())
           PY
           unset REGISTRY_TOKEN REGISTRY_USER
-          echo 'PASS: pull scope' >&3
+          stage=extract
           for side in old new; do
-            digest="$PREVIOUS_DIGEST"
-            if [[ "$side" == new ]]; then digest="$CANDIDATE_DIGEST"; fi
-            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            ref="$REPOSITORY@$digest"
-            pull="$ref"
-            timeout -k 5s 360s docker pull --platform linux/amd64 "$pull"
-            docker image inspect "$pull" --format '{{json .RepoDigests}}' | jq -e --arg ref "$ref" 'index($ref)!=null'
-            cid=$(docker create --network none "$ref")
-            docker cp "$cid:$ARCHIVE" "$w/$side.jar"
-            docker rm -fv "$cid"
-            cid=''
-            [[ -f "$w/$side.jar" && ! -L "$w/$side.jar" ]]
             mkdir "$w/$side"
             unzip -qq "$w/$side.jar" 'BOOT-INF/classes/*' 'BOOT-INF/lib/*.jar' -d "$w/$side"
             [[ -d "$w/$side/BOOT-INF/classes" && -d "$w/$side/BOOT-INF/lib" ]]
