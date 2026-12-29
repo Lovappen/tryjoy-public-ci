@@ -79,6 +79,8 @@ jobs:
             if [[ -n "$recipe" ]]; then
               printf 'Failed check recipe at Makefile line %s.\n' "$recipe"
             fi
+            sed -nE 's/^ +File "\/work\/tests\/[A-Za-z0-9_\/-]+\.py", line ([0-9]{1,6}), in test_[A-Za-z0-9_]+$/\1/p' "$transcript" |
+              sort -un | sed -n '1,10s/^/Unittest failure line /p'
             exit "$status"
           fi
           printf 'Repository checks passed.\n'
