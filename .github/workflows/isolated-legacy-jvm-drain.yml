@@ -1,0 +1,37 @@
+name: Isolated legacy JVM drain
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'LincolnTryJoy' &&
+      github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify isolated stop and fixture completion
+        env:
+          SLOT: ${{ matrix.slot }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
+          REGISTRY: ${{ vars.TCR_REGISTRY_HOST }}
+          REGISTRY_USER: ${{ vars.TCR_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.TCR_PUSH_TOKEN }}
+          APPROVED_IMAGES: ${{ secrets.LEGACY_DRAIN_IMAGE_DIGESTS }}
+        run: bash .github/scripts/isolated-legacy-jvm-drain.sh
