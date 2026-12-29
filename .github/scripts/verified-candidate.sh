@@ -30,6 +30,11 @@ root="$RUNNER_TEMP/candidate"
 export DOCKER_CONFIG="$root/docker" REGCTL_CONFIG="$root/regctl.json"
 REGISTRY=ccr.ccs.tencentyun.com
 case "$SERVICE" in
+  app)
+    name=tryfun-parent
+    image=meta-app
+    version=1.18.0-SNAPSHOT
+    expected=af988eef8358cfdf45a7d0df4ef92960072f20617dcaa187b7e1413435245178 ;;
   game)
     name=tryfun-game
     image=meta-game
@@ -118,6 +123,7 @@ elif [[ "$1" == baseline ]]; then
   stage=baseline-jar
   container=$(timeout 60s docker create --platform linux/amd64 "$base")
   module="tryfun-$SERVICE-server"
+  if [[ "$SERVICE" == app ]]; then module=tryfun-app; fi
   timeout 3m docker cp -a "$container:/home/webapps/$module/$module-$version.jar" - >service.tar
   printf 'PASS: immutable base package\n' >&3
 elif [[ "$1" == java ]]; then

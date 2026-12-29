@@ -74,10 +74,17 @@ def changes(service, source, baseline):
     mapper_pattern = re.compile(r"main/resources/(mapper/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.xml)")
     module_pattern = re.compile(r"tryfun-" + service + r"-(common|pojo|server)/src/(.+)")
     for status, name in zip(records[:-1:2], records[1::2]):
+        if service == "app" and re.fullmatch(r"doc/dlc-order-audit[A-Za-z0-9._-]*", name):
+            continue
         require(status in ("A", "M"), "unsupported_change")
-        code_path = module_pattern.fullmatch(name)
-        require(code_path, "unsupported_module")
-        module, relative = code_path.groups()
+        if service == "app":
+            prefix = "tryfun-app/src/"
+            require(name.startswith(prefix), "unsupported_module")
+            module, relative = "server", name.removeprefix(prefix)
+        else:
+            code_path = module_pattern.fullmatch(name)
+            require(code_path, "unsupported_module")
+            module, relative = code_path.groups()
         path = source / name
         require(path.is_file() and path.resolve() == path, "unsafe_checkout_path")
         blob = command(["git", "show", f"HEAD:{name}"], "git_blob", source)
@@ -94,9 +101,14 @@ def changes(service, source, baseline):
                         "unsupported_processor")
                 java[binary] = (module, path, status)
             continue
-        mapper_match = mapper_pattern.fullmatch(relative)
-        require(mapper_match, "unsupported_file")
-        key = module, mapper_match.group(1)
+        if service == "app":
+            require(relative == "main/resources/log4j2.xml", "unsupported_file")
+            resource = "log4j2.xml"
+        else:
+            mapper_match = mapper_pattern.fullmatch(relative)
+            require(mapper_match, "unsupported_file")
+            resource = mapper_match.group(1)
+        key = module, resource
         require(key not in resources, "duplicate_resource_owner")
         resources[key] = (blob, status)
     require(java or resources, "no_production_changes")
@@ -120,6 +132,8 @@ def inventory(archive, unsigned=False):
 
 
 def module_jars(service, entries):
+    if service == "app":
+        return {}
     result = {}
     for module in ("common", "pojo"):
         pattern = rf"{LIBRARIES}tryfun-{service}-{module}-[^/]+\.jar"
@@ -464,7 +478,8 @@ def test_suite(service, source, changed_tests, base_cp, tools, root, approvals):
     names = approvals.read_bytes().splitlines()
     require(0 < len(names) <= 100 and all(SIMPLE_TEST.fullmatch(name) for name in names)
             and len(set(names)) == len(names), "test_approvals")
-    module_roots = [source / f"tryfun-{service}-{name}/src/test" for name in reversed(MODULES)]
+    module_roots = ([source / "tryfun-app/src/test"] if service == "app"
+                    else [source / f"tryfun-{service}-{name}/src/test" for name in reversed(MODULES)])
     test_sources = [root / "java" for root in module_roots if (root / "java").is_dir()]
     test_resources = [root / "resources" for root in module_roots if (root / "resources").is_dir()]
     require(all(path.resolve() == path and not any(entry.is_symlink() for entry in path.rglob("*"))
@@ -551,7 +566,7 @@ def run(args):
 
 def main():
     parser = QuietParser(description=__doc__)
-    parser.add_argument("--service", choices=("admin", "game"), required=True)
+    parser.add_argument("--service", choices=("admin", "game", "app"), required=True)
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--jar", type=Path, required=True)
