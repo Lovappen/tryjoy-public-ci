@@ -177,8 +177,13 @@ fi
 stage=jvm-start
 # Direct attachment keeps raw output private and bounded without enabling
 # a persistent Docker log driver. Only a fixed category can leave this runner.
-(ulimit -f 1024; timeout --kill-after=2s 100s docker start --attach "$container") \
-  >"$work/start.private" 2>&1 &
+# Background workers return status; only the main shell reports it.
+(
+  trap - ERR
+  exec 3>&-
+  ulimit -f 1024
+  exec timeout --kill-after=2s 100s docker start --attach "$container"
+) >"$work/start.private" 2>&1 &
 attached=$!
 wait_marker() {
   local deadline=$((SECONDS + $2))
@@ -193,7 +198,10 @@ if ! wait_marker transaction-open 30; then
 fi
 
 stage=arm
-timeout 45s docker exec "$container" sh -c '
+(
+  trap - ERR
+  exec 3>&-
+  exec timeout 45s docker exec "$container" sh -c '
 set -eu
 [ "$(cat /proc/1/comm)" = init.sh ]
 find_jvm() {
@@ -219,7 +227,8 @@ find_jvm
 [ -f "$mark/transaction-open" ] && [ ! -e "$mark/transaction-committed" ]
 kill -TERM "$child"
 : >"$mark/forwarded"
-' &
+'
+) &
 forwarder=$!
 wait_marker armed 10
 
@@ -227,7 +236,10 @@ stage=stop
 # Read the daemon event from just before stop, for the exact container.
 # The waiting in-container exec is already armed before issuing stop.
 since=$(date +%s)
-timeout --kill-after=2s 15s python3 - "$container" "$since" "$work/exchange/stop-observed" <<'PYOBSERVER' &
+(
+  trap - ERR
+  exec 3>&-
+  exec timeout --kill-after=2s 15s python3 - "$container" "$since" "$work/exchange/stop-observed" <<'PYOBSERVER'
 import json
 import pathlib
 import subprocess
@@ -262,16 +274,24 @@ with subprocess.Popen(
             events.kill()
             events.wait()
 PYOBSERVER
+) &
 observer=$!
-timeout 28s docker stop --time 16 "$container" &
+(
+  trap - ERR
+  exec 3>&-
+  exec timeout 28s docker stop --time 16 "$container"
+) &
 stopper=$!
 wait_marker stop-observed 12
 wait_marker forwarded 4
 wait_marker jvm-drained 6
 wait "$forwarder"
 wait "$stopper"
-wait "$attached" || true
 wait "$observer"
+attach_ok=false
+if wait "$attached"; then
+  attach_ok=true
+fi
 stage=verify
 [[ -f "$work/exchange/jvm-term" && -f "$work/exchange/transaction-committed" ]]
 [[ "$(od -An -tu1 "$work/exchange/transaction-committed" | tr -d ' \n')" == 42 ]]
@@ -279,4 +299,6 @@ code=$(timeout 10s docker inspect --format '{{.State.ExitCode}}' "$container")
 [[ "$code" =~ ^[0-9]+$ ]]
 printf 'CONTAINER_EXIT_CODE=%s\n' "$code" >&3
 [[ "$code" == 0 ]]
+stage=attach
+[[ "$attach_ok" == true ]]
 printf 'PASS wrapper_term_observed=true jvm_ppid=1 jvm_forwarded=true synthetic_commit=once exit_without_sigkill=true agent=verified\n' >&3
