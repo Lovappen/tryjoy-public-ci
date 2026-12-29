@@ -36,7 +36,7 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git -c credential.helper= \
             -c protocol.file.allow=never -c protocol.ext.allow=never fetch -q --depth=1 --no-tags \
-            https://github.com/Lovappen/tryfun-parent.git "$SHA"
+            https://github.com/Lovappen/tryfun-parent.git refs/heads/codex/dlc-purchase-report-20261229
           [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
           unset auth TOKEN
           git archive FETCH_HEAD tools/dlc_purchase | tar -x -C "$RUNNER_TEMP/report-source"
@@ -48,7 +48,11 @@ jobs:
           set -euo pipefail
           umask 077
           image=docker.io/library/python@sha256:b22e52bebdec5808415a214c52d9d46018095cdd48f998fb547ff481e5c8bbba
-          docker pull -q "$image" >/dev/null 2>&1 || { printf 'Failed: 125\n'; exit 125; }
+          for delay in 2 5 10; do
+            docker pull -q "$image" >/dev/null 2>&1 && break
+            sleep "$delay"
+          done
+          docker image inspect "$image" >/dev/null 2>&1 || { printf 'Failed: 125\n'; exit 125; }
           transcript="$RUNNER_TEMP/report-transcript"
           status=0
           timeout -k 10s 5m docker run --rm --network none --read-only --cap-drop ALL \
