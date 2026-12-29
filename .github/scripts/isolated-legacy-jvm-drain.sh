@@ -200,12 +200,14 @@ find_jvm() {
     count=0
     for proc in /proc/[0-9]*; do
         [ "$(cat "$proc/comm" 2>/dev/null || true)" = java ] || continue
-        [ "$(awk '"'"'$1=="PPid:" {print $2}'"'"' "$proc/status" 2>/dev/null || true)" = 1 ] || continue
         count=$((count+1))
         child=${proc##*/}
-        born=$(awk '"'"'{print $22}'"'"' "$proc/stat")
     done
     [ "$count" -eq 1 ]
+    [ "$(awk '"'"'$1=="PPid:" {print $2}'"'"' "/proc/$child/status")" = 1 ]
+    stat=$(cat "/proc/$child/stat")
+    born=$(printf "%s\n" "${stat##*) }" | awk '"'"'{print $20}'"'"')
+    case "$born" in ""|*[!0-9]*) return 1;; esac
 }
 find_jvm
 expected="$child:$born"
@@ -225,19 +227,41 @@ stage=stop
 # Read the daemon event from just before stop, for the exact container.
 # The waiting in-container exec is already armed before issuing stop.
 since=$(date +%s)
-(
-  timeout 15s docker events --since "$since" --filter "container=$container" --filter event=kill --format '{{json .}}' |
-    python3 -c 'import json, pathlib, sys
-for line in sys.stdin:
-    event = json.loads(line)
-    if event.get("Actor",{}).get("Attributes",{}).get("signal") not in ("15","SIGTERM","TERM"):
-        raise SystemExit(1)
-    pathlib.Path(sys.argv[1]).touch(exist_ok=False)
-    break
-else:
-    raise SystemExit(1)
-' "$work/exchange/stop-observed"
-) &
+timeout --kill-after=2s 15s python3 - "$container" "$since" "$work/exchange/stop-observed" <<'PYOBSERVER' &
+import json
+import pathlib
+import subprocess
+import sys
+
+container, since, marker = sys.argv[1:]
+with subprocess.Popen(
+    ["docker", "events", "--since", since, "--filter", f"container={container}",
+     "--filter", "event=kill", "--format", "{{json .}}"],
+    stdout=subprocess.PIPE,
+    text=True,
+) as events:
+    try:
+        for line in events.stdout:
+            event = json.loads(line)
+            actor = event.get("Actor", {})
+            if (event.get("Action") != "kill" or actor.get("ID") != container
+                    or actor.get("Attributes", {}).get("signal") not in ("15", "SIGTERM", "TERM")):
+                raise SystemExit(1)
+            pathlib.Path(marker).touch(exist_ok=False)
+            break
+        else:
+            raise SystemExit(1)
+    finally:
+        # The stream is intentionally stopped after one event. Avoid a shell
+        # pipeline whose expected SIGPIPE could fire the inherited ERR trap.
+        if events.poll() is None:
+            events.terminate()
+        try:
+            events.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            events.kill()
+            events.wait()
+PYOBSERVER
 observer=$!
 timeout 28s docker stop --time 16 "$container" &
 stopper=$!
@@ -247,10 +271,12 @@ wait_marker jvm-drained 6
 wait "$forwarder"
 wait "$stopper"
 wait "$attached" || true
-wait "$observer" || [[ -f "$work/exchange/stop-observed" ]]
+wait "$observer"
 stage=verify
 [[ -f "$work/exchange/jvm-term" && -f "$work/exchange/transaction-committed" ]]
 [[ "$(od -An -tu1 "$work/exchange/transaction-committed" | tr -d ' \n')" == 42 ]]
 code=$(timeout 10s docker inspect --format '{{.State.ExitCode}}' "$container")
-[[ "$code" == 0 || "$code" == 143 ]]
-printf 'PASS wrapper_term_observed=true jvm_forwarded=true synthetic_commit=once exit_without_sigkill=true agent=verified\n' >&3
+[[ "$code" =~ ^[0-9]+$ ]]
+printf 'CONTAINER_EXIT_CODE=%s\n' "$code" >&3
+[[ "$code" == 0 ]]
+printf 'PASS wrapper_term_observed=true jvm_ppid=1 jvm_forwarded=true synthetic_commit=once exit_without_sigkill=true agent=verified\n' >&3
