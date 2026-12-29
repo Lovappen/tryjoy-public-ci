@@ -1,0 +1,79 @@
+name: Isolated report tests
+run-name: Report tests
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Approved full tryfun-parent revision
+        type: string
+        required: true
+permissions: {}
+jobs:
+  tests:
+    if: >-
+      github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.event.repository.fork == false &&
+      github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch approved report tests
+        env:
+          SHA: ${{ inputs.source_sha }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          HOST: ${{ runner.environment }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          exec >/dev/null 2>&1
+          [[ "$HOST" == github-hosted && -z "$DEBUG" && -n "$TOKEN" ]]
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          mkdir "$RUNNER_TEMP/report-source" "$RUNNER_TEMP/report-git"
+          cd "$RUNNER_TEMP/report-git"
+          git init -q
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git -c credential.helper= \
+            -c protocol.file.allow=never -c protocol.ext.allow=never fetch -q --depth=1 --no-tags \
+            https://github.com/Lovappen/tryfun-parent.git refs/heads/codex/dlc-purchase-report-20261229
+          [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]]
+          unset auth TOKEN
+          git archive FETCH_HEAD tools/dlc_purchase | tar -x -C "$RUNNER_TEMP/report-source"
+          cd "$RUNNER_TEMP"
+          rm -rf -- report-git
+
+      - name: Run report tests without network
+        run: |
+          set -euo pipefail
+          umask 077
+          image=docker.io/library/python@sha256:b22e52bebdec5808415a214c52d9d46018095cdd48f998fb547ff481e5c8bbba
+          for delay in 2 5 10; do
+            docker pull -q "$image" >/dev/null 2>&1 && break
+            sleep "$delay"
+          done
+          docker image inspect "$image" >/dev/null 2>&1 || { printf 'Failed: 125\n'; exit 125; }
+          transcript="$RUNNER_TEMP/report-transcript"
+          status=0
+          timeout -k 10s 5m docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+            --log-driver none --pids-limit 64 --memory 512m --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m \
+            --mount "type=bind,source=$RUNNER_TEMP/report-source,target=/work,readonly" --workdir /work \
+            "$image" python3 -B -m unittest discover -s tools/dlc_purchase -p 'test_*.py' \
+            >"$transcript" 2>&1 || status=$?
+          if [[ "$status" != 0 ]]; then
+            printf 'Failed: %d\n' "$status"
+            exit "$status"
+          fi
+          count=$(sed -nE 's/^Ran ([0-9]{1,6}) tests? in [0-9.]+s$/\1/p' "$transcript" | tail -1)
+          if [[ ! "$count" =~ ^[1-9][0-9]{0,5}$ ]] || [[ "$(tail -n 1 "$transcript")" != OK ]]; then
+            printf 'Failed: 1\n'
+            exit 1
+          fi
+          printf 'Passed: %d\n' "$count"
+
+      - name: Clean private files
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/report-source" "$RUNNER_TEMP/report-git" \
+            "$RUNNER_TEMP/report-transcript" >/dev/null 2>&1
