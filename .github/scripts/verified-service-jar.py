@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 SCRIPTS = Path(__file__).resolve().parent
-VERSIONS = {"admin": "1.17.0-SNAPSHOT", "game": "1.18.0-SNAPSHOT"}
+VERSIONS = {"app": "1.18.0-SNAPSHOT", "admin": "1.17.0-SNAPSHOT", "game": "1.18.0-SNAPSHOT"}
 COMMIT_LABEL = "tryfun.git.sha"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SPRING_CORE = re.compile(r"BOOT-INF/lib/spring-core-([0-9]+\.[0-9]+\.[0-9]+(?:\.[A-Za-z0-9]+)?)\.jar")
@@ -267,7 +267,9 @@ def run(args):
     labels = base_config["config"].get("Labels")
     require(labels is None or isinstance(labels, dict), "base_labels")
     require(labels is None or COMMIT_LABEL not in labels or labels[COMMIT_LABEL] == baseline, "baseline_label")
-    module = f"tryfun-{service}-server"
+    if service == "app":
+        require(labels is not None and labels.get(COMMIT_LABEL) == baseline, "baseline_label")
+    module = "tryfun-app" if service == "app" else f"tryfun-{service}-server"
     jar = f"{module}-{VERSIONS[service]}.jar"
     overlay = load_overlay()
     try:

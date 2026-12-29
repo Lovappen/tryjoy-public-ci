@@ -7,7 +7,7 @@ on:
       component:
         type: choice
         required: true
-        options: [game, admin, web]
+        options: [game, admin, web, app]
       approval:
         description: SHA-256 of the reviewed private build specification
         type: string
