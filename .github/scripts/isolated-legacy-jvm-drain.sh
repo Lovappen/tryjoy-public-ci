@@ -177,8 +177,13 @@ fi
 stage=jvm-start
 # Direct attachment keeps raw output private and bounded without enabling
 # a persistent Docker log driver. Only a fixed category can leave this runner.
-(ulimit -f 1024; timeout --kill-after=2s 100s docker start --attach "$container") \
-  >"$work/start.private" 2>&1 &
+# Background workers return status; only the main shell reports it.
+(
+  trap - ERR
+  exec 3>&-
+  ulimit -f 1024
+  exec timeout --kill-after=2s 100s docker start --attach "$container"
+) >"$work/start.private" 2>&1 &
 attached=$!
 wait_marker() {
   local deadline=$((SECONDS + $2))
@@ -193,19 +198,24 @@ if ! wait_marker transaction-open 30; then
 fi
 
 stage=arm
-timeout 45s docker exec "$container" sh -c '
+(
+  trap - ERR
+  exec 3>&-
+  exec timeout 45s docker exec "$container" sh -c '
 set -eu
 [ "$(cat /proc/1/comm)" = init.sh ]
 find_jvm() {
     count=0
     for proc in /proc/[0-9]*; do
         [ "$(cat "$proc/comm" 2>/dev/null || true)" = java ] || continue
-        [ "$(awk '"'"'$1=="PPid:" {print $2}'"'"' "$proc/status" 2>/dev/null || true)" = 1 ] || continue
         count=$((count+1))
         child=${proc##*/}
-        born=$(awk '"'"'{print $22}'"'"' "$proc/stat")
     done
     [ "$count" -eq 1 ]
+    [ "$(awk '"'"'$1=="PPid:" {print $2}'"'"' "/proc/$child/status")" = 1 ]
+    stat=$(cat "/proc/$child/stat")
+    born=$(printf "%s\n" "${stat##*) }" | awk '"'"'{print $20}'"'"')
+    case "$born" in ""|*[!0-9]*) return 1;; esac
 }
 find_jvm
 expected="$child:$born"
@@ -217,7 +227,8 @@ find_jvm
 [ -f "$mark/transaction-open" ] && [ ! -e "$mark/transaction-committed" ]
 kill -TERM "$child"
 : >"$mark/forwarded"
-' &
+'
+) &
 forwarder=$!
 wait_marker armed 10
 
@@ -226,31 +237,68 @@ stage=stop
 # The waiting in-container exec is already armed before issuing stop.
 since=$(date +%s)
 (
-  timeout 15s docker events --since "$since" --filter "container=$container" --filter event=kill --format '{{json .}}' |
-    python3 -c 'import json, pathlib, sys
-for line in sys.stdin:
-    event = json.loads(line)
-    if event.get("Actor",{}).get("Attributes",{}).get("signal") not in ("15","SIGTERM","TERM"):
-        raise SystemExit(1)
-    pathlib.Path(sys.argv[1]).touch(exist_ok=False)
-    break
-else:
-    raise SystemExit(1)
-' "$work/exchange/stop-observed"
+  trap - ERR
+  exec 3>&-
+  exec timeout --kill-after=2s 15s python3 - "$container" "$since" "$work/exchange/stop-observed" <<'PYOBSERVER'
+import json
+import pathlib
+import subprocess
+import sys
+
+container, since, marker = sys.argv[1:]
+with subprocess.Popen(
+    ["docker", "events", "--since", since, "--filter", f"container={container}",
+     "--filter", "event=kill", "--format", "{{json .}}"],
+    stdout=subprocess.PIPE,
+    text=True,
+) as events:
+    try:
+        for line in events.stdout:
+            event = json.loads(line)
+            actor = event.get("Actor", {})
+            if (event.get("Action") != "kill" or actor.get("ID") != container
+                    or actor.get("Attributes", {}).get("signal") not in ("15", "SIGTERM", "TERM")):
+                raise SystemExit(1)
+            pathlib.Path(marker).touch(exist_ok=False)
+            break
+        else:
+            raise SystemExit(1)
+    finally:
+        # The stream is intentionally stopped after one event. Avoid a shell
+        # pipeline whose expected SIGPIPE could fire the inherited ERR trap.
+        if events.poll() is None:
+            events.terminate()
+        try:
+            events.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            events.kill()
+            events.wait()
+PYOBSERVER
 ) &
 observer=$!
-timeout 28s docker stop --time 16 "$container" &
+(
+  trap - ERR
+  exec 3>&-
+  exec timeout 28s docker stop --time 16 "$container"
+) &
 stopper=$!
 wait_marker stop-observed 12
 wait_marker forwarded 4
 wait_marker jvm-drained 6
 wait "$forwarder"
 wait "$stopper"
-wait "$attached" || true
-wait "$observer" || [[ -f "$work/exchange/stop-observed" ]]
+wait "$observer"
+attach_ok=false
+if wait "$attached"; then
+  attach_ok=true
+fi
 stage=verify
 [[ -f "$work/exchange/jvm-term" && -f "$work/exchange/transaction-committed" ]]
 [[ "$(od -An -tu1 "$work/exchange/transaction-committed" | tr -d ' \n')" == 42 ]]
 code=$(timeout 10s docker inspect --format '{{.State.ExitCode}}' "$container")
-[[ "$code" == 0 || "$code" == 143 ]]
-printf 'PASS wrapper_term_observed=true jvm_forwarded=true synthetic_commit=once exit_without_sigkill=true agent=verified\n' >&3
+[[ "$code" =~ ^[0-9]+$ ]]
+printf 'CONTAINER_EXIT_CODE=%s\n' "$code" >&3
+[[ "$code" == 0 ]]
+stage=attach
+[[ "$attach_ok" == true ]]
+printf 'PASS wrapper_term_observed=true jvm_ppid=1 jvm_forwarded=true synthetic_commit=once exit_without_sigkill=true agent=verified\n' >&3
