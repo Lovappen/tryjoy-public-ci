@@ -38,6 +38,7 @@ mkdir "$DOCKER_CONFIG"
 container=
 cleanup() {
   if [[ -n "$container" ]]; then timeout 15s docker rm --force "$container" || true; fi
+  if [[ -d "$work/agent" ]]; then find "$work/agent" -type d -exec chmod u+w {} + || true; fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -97,6 +98,10 @@ with tarfile.open(archive, "r:") as source:
         raise ValueError("Missing agent JAR")
     source.extractall(root, members=members, filter="data")
 PYAGENT
+# The image runs the app as an unprivileged user. Only the bind-mounted
+# agent subtree is traversable; the surrounding runner directory stays private.
+find "$work/agent" -type f -exec chmod 0444 {} +
+find "$work/agent" -depth -type d -exec chmod 0555 {} +
 rm -f -- "$work/agent.tar"
 rm -rf -- "$DOCKER_CONFIG"
 stage=fixture
@@ -139,14 +144,42 @@ javac --release 8 -d "$work/classes" "$work/DrainFixture.java"
 jar cfe "$work/fixture.jar" DrainFixture -C "$work/classes" .
 chmod 0444 "$work/fixture.jar"
 
-stage=start
-container=$(timeout 30s docker create --pull never --network none --memory 6g --memory-swap 6g --cpus 2 \
+classify_start_failure() {
+  local detail=$1 category=UNCLASSIFIED
+  if grep -Eiq 'error mounting|mount.*(not a directory|no such file)|invalid mount' "$detail"; then
+    category=MOUNT
+  elif grep -Eiq 'Error opening zip file|agent library failed|agent.*premain|JAR manifest.*agent' "$detail"; then
+    category=JAVA_AGENT
+  elif grep -Eiq 'permission denied|operation not permitted|read-only file system' "$detail"; then
+    category=FILESYSTEM_ACCESS
+  elif grep -Eiq 'could not reserve enough space|out of memory|cgroup|resource temporarily unavailable' "$detail"; then
+    category=RESOURCE_LIMIT
+  elif grep -Eiq 'OCI runtime|containerd|shim task|docker daemon' "$detail"; then
+    category=CONTAINER_RUNTIME
+  elif grep -Eiq 'unable to access jarfile|could not find or load main class|no main manifest' "$detail"; then
+    category=JAVA_ENTRYPOINT
+  elif grep -Eiq 'could not create the java virtual machine|unrecognized.*option' "$detail"; then
+    category=JAVA_OPTIONS
+  fi
+  printf 'START_DIAGNOSTIC=%s\n' "$category" >&3
+}
+
+stage=container-create
+if ! container=$(timeout 30s docker create --pull never --network none --memory 6g --memory-swap 6g --cpus 2 \
   --pids-limit 160 --cap-drop ALL --security-opt no-new-privileges --log-driver none --restart no \
   --mount "type=bind,src=$work/fixture.jar,dst=$jar,readonly" \
   --mount "type=bind,src=$work/agent,dst=/home/skywalking-agent,readonly" \
   --mount "type=bind,src=$work/exchange,dst=/tmp/isolated-drain" \
-  -e "SERVICE_CODE=$module" -e "SERVICE_VERSION=$version" -e ENV=release -e SPRING_PROFILES_ACTIVE=release "$ref")
-timeout 20s docker start "$container"
+  -e "SERVICE_CODE=$module" -e "SERVICE_VERSION=$version" -e ENV=release -e SPRING_PROFILES_ACTIVE=release "$ref" 2>"$work/create.private"); then
+  classify_start_failure "$work/create.private"
+  false
+fi
+stage=jvm-start
+# Direct attachment keeps raw output private and bounded without enabling
+# a persistent Docker log driver. Only a fixed category can leave this runner.
+(ulimit -f 1024; timeout --kill-after=2s 100s docker start --attach "$container") \
+  >"$work/start.private" 2>&1 &
+attached=$!
 wait_marker() {
   local deadline=$((SECONDS + $2))
   until [[ -f "$work/exchange/$1" ]]; do
@@ -154,7 +187,10 @@ wait_marker() {
     sleep 0.05
   done
 }
-wait_marker transaction-open 30
+if ! wait_marker transaction-open 30; then
+  classify_start_failure "$work/start.private"
+  false
+fi
 
 stage=arm
 timeout 45s docker exec "$container" sh -c '
@@ -210,6 +246,7 @@ wait_marker forwarded 4
 wait_marker jvm-drained 6
 wait "$forwarder"
 wait "$stopper"
+wait "$attached" || true
 wait "$observer" || [[ -f "$work/exchange/stop-observed" ]]
 stage=verify
 [[ -f "$work/exchange/jvm-term" && -f "$work/exchange/transaction-committed" ]]
