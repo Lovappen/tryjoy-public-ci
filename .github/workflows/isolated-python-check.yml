@@ -24,11 +24,11 @@ jobs:
       github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      RUNNER_KIND: ${{ runner.environment }}
-      RUN_DEBUG: ${{ runner.debug }}
     steps:
       - name: Prepare test tooling before fetching source
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+          RUN_DEBUG: ${{ runner.debug }}
         run: |
           set -euo pipefail
           [[ "$RUNNER_KIND" == github-hosted && -z "$RUN_DEBUG" ]]
@@ -48,10 +48,10 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$SOURCE_REPOSITORY" =~ ^Lovappen/[A-Za-z0-9_.-]+$ && -n "$SOURCE_TOKEN" ]]
           if ! (
-            mkdir "$RUNNER_TEMP/python-check-source"
-            cd "$RUNNER_TEMP/python-check-source"
-            git init -q
-            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
+            mkdir "$RUNNER_TEMP/python-check-source" &&
+            cd "$RUNNER_TEMP/python-check-source" &&
+            git init -q &&
+            auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0) &&
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
               git -c credential.helper= -c protocol.file.allow=never -c protocol.ext.allow=never \
               fetch -q --no-tags --depth=1 "https://github.com/$SOURCE_REPOSITORY.git" "$SOURCE_SHA" &&
@@ -65,16 +65,24 @@ jobs:
       - name: Run offline checks
         run: |
           set -euo pipefail
-          if ! timeout -k 10s 8m docker run --rm --network none --read-only --cap-drop ALL \
+          umask 077
+          transcript="$RUNNER_TEMP/python-check-transcript"
+          status=0
+          timeout -k 10s 8m docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt=no-new-privileges --user "$(id -u):$(id -g)" --env HOME=/tmp \
             --log-driver none --pids-limit 128 --memory 512m --tmpfs /tmp:rw,nosuid,nodev,size=128m \
             --mount "type=bind,source=$RUNNER_TEMP/python-check-source,target=/work" --workdir /work \
-            isolated-python-check make check >/dev/null 2>&1; then
-            printf 'Repository checks failed.\n'
-            exit 1
+            isolated-python-check make check >"$transcript" 2>&1 || status=$?
+          if (( status != 0 )); then
+            printf 'Repository checks failed (exit %d).\n' "$status"
+            recipe=$(sed -nE 's/^make: \*\*\* \[Makefile:([0-9]{1,4}): check\] Error [0-9]+$/\1/p' "$transcript" | tail -1)
+            if [[ -n "$recipe" ]]; then
+              printf 'Failed check recipe at Makefile line %s.\n' "$recipe"
+            fi
+            exit "$status"
           fi
           printf 'Repository checks passed.\n'
 
       - name: Clean private workspace
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP/python-check-source" >/dev/null 2>&1
+        run: rm -rf -- "$RUNNER_TEMP/python-check-source" "$RUNNER_TEMP/python-check-transcript" >/dev/null 2>&1
