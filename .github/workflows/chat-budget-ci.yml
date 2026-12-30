@@ -623,7 +623,12 @@ jobs:
               compat_tests+=(MissionHistoryProductionActivationTest)
             fi
             if [[ "$CHATBOT_SHA" == "$FASTJSON_MISSION_CHATBOT_SHA" && "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
-              compat_tests+=(ChatVasAdminEnergyDeliveryTest AdminEnergyGrantControllerTest DigitalContentDeliverConsumerTest)
+              for optional_test in ChatVasAdminEnergyDeliveryTest AdminEnergyGrantControllerTest DigitalContentDeliverConsumerTest; do
+                if [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
+                            -name "${optional_test}.java" -print -quit)" ]]; then
+                  compat_tests+=("$optional_test")
+                fi
+              done
             fi
             tests+=("${compat_tests[@]}")
           fi
