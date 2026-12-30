@@ -65,8 +65,8 @@ env:
   MODERATION_VERSION: '1.1.0-tms-once.1'
   COMPAT_CHATBOT_SHA: '2ef81f98fba0d91c25dd685d56068dd16e52949b'
   COMPAT_CHATBOT_TREE: '985e66b9a1d0e29c5d6f0146c1ee08b545ab0aa4'
-  FASTJSON_MISSION_CHATBOT_SHA: 'c90d0f60fb11e652d3cf4374bfa7628d5f5918fe'
-  FASTJSON_MISSION_CHATBOT_TREE: '20b63b07980be9c0ef1353fd604eaf73f4d80319'
+  FASTJSON_MISSION_CHATBOT_SHA: 'b3e995d6644abe68ec1456bc20d214e490b45b5e'
+  FASTJSON_MISSION_CHATBOT_TREE: '4ffad1a073ccaf5e60a20bb3eaf070dd17a8e1f8'
   REV90_BASE_IMAGE_DIGEST: 'sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92'
 
 jobs:
@@ -1072,7 +1072,7 @@ jobs:
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$GITHUB_REPOSITORY" == Lovappen/tryjoy-public-ci ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$REV90_BASE_IMAGE_DIGEST" == sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92 ]]
-          [[ "$FASTJSON_MISSION_CHATBOT_SHA" == c90d0f60fb11e652d3cf4374bfa7628d5f5918fe ]]
+          [[ "$FASTJSON_MISSION_CHATBOT_SHA" == b3e995d6644abe68ec1456bc20d214e490b45b5e ]]
           source_image="rev90-mission-image-verify:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           tag="prod-mission-rev90-capsule-${FASTJSON_MISSION_CHATBOT_SHA}-${GITHUB_RUN_ID}"
           image="$IMAGE_REPOSITORY:$tag"
