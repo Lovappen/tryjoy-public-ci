@@ -22,9 +22,15 @@ HOST = "ccr.ccs.tencentyun.com"
 MISSION_REV90_BASE = "sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92"
 MISSION_REV90_SOURCE = "290df9684be2432c1232c9db0515097818da56b9"
 VERIFIED_SERVICE_BASE_HASHES = {
-    "meta-app": "af988eef8358cfdf45a7d0df4ef92960072f20617dcaa187b7e1413435245178",
-    "meta-game": "0b111ab01611fafa5d89944307e7661321dbe73c13ab63c7a35e27a6e3c68b48",
-    "meta-admin": "93f976f92352ac9626292df084df4e9e127701cfc3f58013fa73fb57af80c840",
+    "meta-app": (
+        "af988eef8358cfdf45a7d0df4ef92960072f20617dcaa187b7e1413435245178",
+        "1c0ee2424d12c135b26bb0347f512ac182af2203a38c097343a5df1a61369817",
+    ),
+    "meta-game": ("0b111ab01611fafa5d89944307e7661321dbe73c13ab63c7a35e27a6e3c68b48",),
+    "meta-admin": (
+        "93f976f92352ac9626292df084df4e9e127701cfc3f58013fa73fb57af80c840",
+        "2cd8306c3f5dfcef0b0b3c4e12c1a25ef22f46661f8ae7ce53a9f6bb9055fd82",
+    ),
 }
 PROD_CANDIDATE_BASE_HASHES = {
     "meta-app": ("2ef144e5a2618c55719d0601733b68f3d6fd75d798191203799aca6fb97104a4",),
@@ -570,7 +576,8 @@ def run(stage, args, config_path):
         service = repo[len(namespace):]
         if verified_service:
             actual = hashlib.sha256(base.encode("ascii")).hexdigest()
-            require(hmac.compare_digest(actual, VERIFIED_SERVICE_BASE_HASHES.get(service, "")))
+            expected = VERIFIED_SERVICE_BASE_HASHES.get(service, ())
+            require(any(hmac.compare_digest(actual, pin) for pin in expected))
             tag = "verified-{}-{}".format(source_sha, run_id)
         elif mission_rev90:
             require(source_sha == MISSION_REV90_SOURCE)

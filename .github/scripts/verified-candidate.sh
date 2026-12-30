@@ -34,17 +34,23 @@ case "$SERVICE" in
     name=tryfun-parent
     image=meta-app
     version=1.18.0-SNAPSHOT
-    expected=af988eef8358cfdf45a7d0df4ef92960072f20617dcaa187b7e1413435245178 ;;
+    expected=(
+      af988eef8358cfdf45a7d0df4ef92960072f20617dcaa187b7e1413435245178
+      1c0ee2424d12c135b26bb0347f512ac182af2203a38c097343a5df1a61369817
+    ) ;;
   game)
     name=tryfun-game
     image=meta-game
     version=1.18.0-SNAPSHOT
-    expected=0b111ab01611fafa5d89944307e7661321dbe73c13ab63c7a35e27a6e3c68b48 ;;
+    expected=(0b111ab01611fafa5d89944307e7661321dbe73c13ab63c7a35e27a6e3c68b48) ;;
   admin)
     name=tryfun-meta-admin
     image=meta-admin
     version=1.17.0-SNAPSHOT
-    expected=93f976f92352ac9626292df084df4e9e127701cfc3f58013fa73fb57af80c840 ;;
+    expected=(
+      93f976f92352ac9626292df084df4e9e127701cfc3f58013fa73fb57af80c840
+      2cd8306c3f5dfcef0b0b3c4e12c1a25ef22f46661f8ae7ce53a9f6bb9055fd82
+    ) ;;
   web) name=admin; image=meta-admin ;;
   *) exit 1 ;;
 esac
@@ -63,7 +69,8 @@ CANDIDATE=$(jq -er '.candidate' spec.json)
 if [[ "$SERVICE" != web ]]; then
   BASE_DIGEST=$(jq -er '.digest' spec.json)
   [[ "$BASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-  printf %s "$BASE_DIGEST" | sha256sum | awk '{print $1}' | grep -Fxq "$expected"
+  actual=$(printf %s "$BASE_DIGEST" | sha256sum | awk '{print $1}')
+  printf '%s\n' "${expected[@]}" | grep -Fxq -- "$actual"
 fi
 repository="$REGISTRY/tryjoy/$image"
 client_sha=5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4

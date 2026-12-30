@@ -19,6 +19,14 @@ SCRIPTS = Path(__file__).resolve().parent
 VERSIONS = {"app": "1.18.0-SNAPSHOT", "admin": "1.17.0-SNAPSHOT", "game": "1.18.0-SNAPSHOT"}
 COMMIT_LABEL = "tryfun.git.sha"
 COMMIT = re.compile(r"[0-9a-f]{40}")
+IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# Digest hash -> hash of the newline-delimited service, image label, source baseline and digest.
+REVIEWED_BASE_IMAGE_IDENTITIES = {
+    "1c0ee2424d12c135b26bb0347f512ac182af2203a38c097343a5df1a61369817":
+        "b145561a5c709e5e0c4a9fffd09f3411df195b41d0d55cccfc64a336c79334bc",
+    "2cd8306c3f5dfcef0b0b3c4e12c1a25ef22f46661f8ae7ce53a9f6bb9055fd82":
+        "3595c96ba4ee9f18e3958e5730f681c2d0571da1e0a00a3bcb62ce14ecef52f6",
+}
 SPRING_CORE = re.compile(r"BOOT-INF/lib/spring-core-([0-9]+\.[0-9]+\.[0-9]+(?:\.[A-Za-z0-9]+)?)\.jar")
 MAVEN_CENTRAL = ("repo.maven.apache.org", "repo1.maven.org")
 RUNNER_IMAGE = "docker.io/library/python@sha256:b22e52bebdec5808415a214c52d9d46018095cdd48f998fb547ff481e5c8bbba"
@@ -266,9 +274,19 @@ def run(args):
     base_config = json.loads(Path("base-config.json").read_bytes())
     labels = base_config["config"].get("Labels")
     require(labels is None or isinstance(labels, dict), "base_labels")
-    require(labels is None or COMMIT_LABEL not in labels or labels[COMMIT_LABEL] == baseline, "baseline_label")
-    if service == "app":
-        require(labels is not None and labels.get(COMMIT_LABEL) == baseline, "baseline_label")
+    spec = json.loads(Path("spec.json").read_bytes())
+    digest = spec.get("digest")
+    require(isinstance(digest, str) and IMAGE_DIGEST.fullmatch(digest), "baseline_identity")
+    expected_identity = REVIEWED_BASE_IMAGE_IDENTITIES.get(hashlib.sha256(digest.encode("ascii")).hexdigest())
+    if expected_identity is not None:
+        label = (labels or {}).get(COMMIT_LABEL)
+        require(isinstance(label, str) and COMMIT.fullmatch(label), "baseline_identity")
+        identity = "\n".join((service, label, baseline, digest)).encode("ascii")
+        require(hashlib.sha256(identity).hexdigest() == expected_identity, "baseline_identity")
+    else:
+        require(labels is None or COMMIT_LABEL not in labels or labels[COMMIT_LABEL] == baseline, "baseline_label")
+        if service == "app":
+            require(labels is not None and labels.get(COMMIT_LABEL) == baseline, "baseline_label")
     module = "tryfun-app" if service == "app" else f"tryfun-{service}-server"
     jar = f"{module}-{VERSIONS[service]}.jar"
     overlay = load_overlay()
