@@ -596,6 +596,13 @@ jobs:
             if [[ "$PLATFORM_OUTCOME" == success ]]; then
               images=("${TARGET_PLATFORM}-1.png" "${TARGET_PLATFORM}-2.png")
               [[ -f "${images[0]}" && ! -L "${images[0]}" && -f "${images[1]}" && ! -L "${images[1]}" ]] || exit 85
+              if [[ "$TARGET_PLATFORM" == web ]]; then
+                for overlay in web-arena3d_wave_panel.png web-arena3d_action_selector.png web-arena3d_settings_overlay.png web-arena3d_exit_confirm.png; do
+                  if [[ -f "$overlay" && ! -L "$overlay" ]]; then
+                    images+=("$overlay")
+                  fi
+                done
+              fi
               node - "${images[@]}" <<'NODE' || exit 82
               const fs = require("node:fs");
               const paths = process.argv.slice(2);
