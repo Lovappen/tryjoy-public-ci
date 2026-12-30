@@ -22,7 +22,7 @@ LAYER_TYPE = "application/vnd.docker.image.rootfs.diff.tar.gzip"
 LIMIT = 16 * 1024**2
 BLOCK = 1024**2
 MISSION_REV90_BASE = "sha256:4dad97a81a286fee3087d8ed51e9a023d83d42ad2a4690bcc1c7ca9578cb9f92"
-MISSION_REV90_SOURCE = "b3e995d6644abe68ec1456bc20d214e490b45b5e"
+MISSION_REV90_SOURCE = "290df9684be2432c1232c9db0515097818da56b9"
 
 
 def require(condition):
