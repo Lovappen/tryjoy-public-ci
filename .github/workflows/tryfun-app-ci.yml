@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lovappen/tryfun-build
-          ref: f77975c344f768d3bf9df91fb75779aec76e735e
+          ref: 301f9b27377d34d5a50296a4ad9e911a9d9a8309
           token: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           persist-credentials: false
           path: deps/tryfun-build-starters
@@ -240,7 +240,7 @@ jobs:
           run_mvn "tryfun-build-110" -Dmaven.test.skip=true -f deps/tryfun-build-110/pom.xml clean install
           run_mvn "tryfun-build-110-orig-starters" -Dmaven.test.skip=true -f deps/tryfun-build-110-orig/tryfun-starters/pom.xml clean install -pl tryfun-spring-boot-starter-rocketmq,tryfun-spring-boot-starter-rds,tryfun-spring-boot-starter-risk
           run_mvn "tryfun-build-111" -Dmaven.test.skip=true -f deps/tryfun-build-111/pom.xml clean install
-          run_mvn "tryfun-build-push-114" -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter-push -am
+          run_mvn "tryfun-build-starters-latest" -Dmaven.test.skip=true -f deps/tryfun-build-starters/pom.xml clean install -pl tryfun-starters/tryfun-spring-boot-starter,tryfun-starters/tryfun-spring-boot-starter-push -am
           sed -i 's|<version>1.18.2-SNAPSHOT</version>|<version>1.18.1-SNAPSHOT</version>|' deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml
           run_mvn "tryfun-metapower-common-181" -Dmaven.test.skip=true -f deps/tryfun-project/tryfun-metapower/tryfun-metapower-common/pom.xml clean install
           git -C deps/tryfun-project checkout -- tryfun-metapower/tryfun-metapower-common/pom.xml
