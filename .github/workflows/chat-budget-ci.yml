@@ -622,6 +622,12 @@ jobs:
                         -name MissionHistoryProductionActivationTest.java -print -quit)" ]]; then
               compat_tests+=(MissionHistoryProductionActivationTest)
             fi
+            for optional_phase1_test in ArkTapReplyPhase1Test ArkReflectionPhase1Test DirectConvStarterPhase1Test; do
+              if [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
+                          -name "${optional_phase1_test}.java" -print -quit)" ]]; then
+                compat_tests+=("$optional_phase1_test")
+              fi
+            done
             if [[ "$CHATBOT_SHA" == "$FASTJSON_MISSION_CHATBOT_SHA" && "$VERIFY_FASTJSON_COMPATIBILITY" == true ]]; then
               for optional_test in ChatVasAdminEnergyDeliveryTest AdminEnergyGrantControllerTest DigitalContentDeliverConsumerTest; do
                 if [[ -n "$(find chatbot/tryfun-chatbot-server/src/test/java -type f \
