@@ -10,6 +10,14 @@ on:
         description: Deliver the verified guest payload and metadata to the same versioned prefix
         type: boolean
         default: false
+      existing_bytecode_sha256:
+        description: SHA-256 of app.qjbc already verified at the exact release prefix
+        type: string
+        default: ''
+      existing_pack_sha256:
+        description: SHA-256 of app.pak already verified at the exact release prefix
+        type: string
+        default: ''
 permissions: {}
 concurrency:
   group: guest-verified-entry
@@ -69,6 +77,8 @@ jobs:
           CONFIG_URL: ${{ secrets.GUEST_CONFIG_PUT }}
           RELEASE_PREFIX: ${{ secrets.GUEST_RELEASE_PREFIX }}
           INCLUDE_GUEST: ${{ inputs.include_guest }}
+          EXISTING_BYTECODE_SHA256: ${{ inputs.existing_bytecode_sha256 }}
+          EXISTING_PACK_SHA256: ${{ inputs.existing_pack_sha256 }}
           BYTECODE_URL: ${{ inputs.include_guest && secrets.GUEST_BYTECODE_PUT || '' }}
           PACK_URL: ${{ inputs.include_guest && secrets.GUEST_PACK_PUT || '' }}
           METADATA_URL: ${{ inputs.include_guest && secrets.GUEST_METADATA_PUT || '' }}
@@ -77,6 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 -I - <<'PY' >/dev/null 2>&1
+          from hashlib import file_digest
           from html.parser import HTMLParser
           import http.client
           import os
@@ -108,7 +119,15 @@ jobs:
               ("pocket.config.json", "application/json", "CONFIG_URL"),
               ("index.html", "text/html; charset=utf-8", "ENTRY_URL"),
           )
-          if os.environ["INCLUDE_GUEST"] == "true":
+          include_guest = os.environ["INCLUDE_GUEST"] == "true"
+          existing = {
+              "app.qjbc": os.environ["EXISTING_BYTECODE_SHA256"],
+              "app.pak": os.environ["EXISTING_PACK_SHA256"],
+          }
+          if any(value and (not include_guest or not re.fullmatch(r"[0-9a-f]{64}", value))
+                 for value in existing.values()):
+              sys.exit(74)
+          if include_guest:
               files = (
                   ("app.qjbc", "application/octet-stream", "BYTECODE_URL"),
                   ("app.pak", "application/octet-stream", "PACK_URL"),
@@ -117,7 +136,7 @@ jobs:
                   ("build-info.json", "application/json", "BUILD_URL"),
               ) + files
           uploads = []
-          for filename, media_type, env_name in files:
+          for index, (filename, media_type, env_name) in enumerate(files):
               try:
                   parsed = parse_https_url(os.environ[env_name])
                   signed_headers = parse_qs(parsed.query).get("q-header-list", [])
@@ -132,7 +151,15 @@ jobs:
               candidate = output / filename
               if candidate.is_symlink() or not candidate.is_file() or not candidate.stat().st_size:
                   sys.exit(73)
-              uploads.append((parsed.path + "?" + parsed.query, media_type, candidate))
+              digest = existing.get(filename)
+              if digest:
+                  try:
+                      with candidate.open("rb") as body:
+                          if file_digest(body, "sha256").hexdigest() != digest:
+                              sys.exit(75 + index)
+                  except OSError:
+                      sys.exit(75 + index)
+              uploads.append((parsed.path + "?" + parsed.query, media_type, candidate, bool(digest)))
 
           class BaseParser(HTMLParser):
               def __init__(self):
@@ -153,7 +180,9 @@ jobs:
           if parser.bases != [[expected_base]]:
               sys.exit(78)
 
-          for index, (target, media_type, candidate) in enumerate(uploads):
+          for index, (target, media_type, candidate, already_present) in enumerate(uploads):
+              if already_present:
+                  continue
               try:
                   with candidate.open("rb") as body:
                       connection = http.client.HTTPSConnection(prefix.netloc, timeout=45)
