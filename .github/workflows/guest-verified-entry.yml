@@ -6,6 +6,10 @@ on:
         description: Reviewed private delivery commit
         required: true
         type: string
+      include_guest:
+        description: Deliver the verified guest payload and metadata to the same versioned prefix
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   group: guest-verified-entry
@@ -64,6 +68,12 @@ jobs:
           ENTRY_URL: ${{ secrets.GUEST_ENTRY_PUT }}
           CONFIG_URL: ${{ secrets.GUEST_CONFIG_PUT }}
           RELEASE_PREFIX: ${{ secrets.GUEST_RELEASE_PREFIX }}
+          INCLUDE_GUEST: ${{ inputs.include_guest }}
+          BYTECODE_URL: ${{ inputs.include_guest && secrets.GUEST_BYTECODE_PUT || '' }}
+          PACK_URL: ${{ inputs.include_guest && secrets.GUEST_PACK_PUT || '' }}
+          METADATA_URL: ${{ inputs.include_guest && secrets.GUEST_METADATA_PUT || '' }}
+          MANIFEST_URL: ${{ inputs.include_guest && secrets.GUEST_MANIFEST_PUT || '' }}
+          BUILD_URL: ${{ inputs.include_guest && secrets.GUEST_BUILD_PUT || '' }}
         run: |
           set -euo pipefail
           /usr/bin/python3 -I - <<'PY' >/dev/null 2>&1
@@ -98,6 +108,14 @@ jobs:
               ("pocket.config.json", "application/json", "CONFIG_URL"),
               ("index.html", "text/html; charset=utf-8", "ENTRY_URL"),
           )
+          if os.environ["INCLUDE_GUEST"] == "true":
+              files = (
+                  ("app.qjbc", "application/octet-stream", "BYTECODE_URL"),
+                  ("app.pak", "application/octet-stream", "PACK_URL"),
+                  ("app.bytecode.json", "application/json", "METADATA_URL"),
+                  ("guest-manifest.json", "application/json", "MANIFEST_URL"),
+                  ("build-info.json", "application/json", "BUILD_URL"),
+              ) + files
           uploads = []
           for filename, media_type, env_name in files:
               try:
@@ -146,11 +164,11 @@ jobs:
                               "x-cos-forbid-overwrite": "true",
                           })
                           if connection.getresponse().status not in (200, 201, 204):
-                              sys.exit(74 + index)
+                              sys.exit(80 + index)
                       finally:
                           connection.close()
               except (OSError, http.client.HTTPException):
-                  sys.exit(76 + index)
+                  sys.exit(90 + index)
           PY
 
       - name: Clean workspace
