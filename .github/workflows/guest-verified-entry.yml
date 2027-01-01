@@ -1,0 +1,158 @@
+name: Guest verified entry
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Reviewed private delivery commit
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: guest-verified-entry
+  cancel-in-progress: false
+jobs:
+  deliver:
+    if: github.repository == 'Lovappen/tryjoy-public-ci' && github.ref == 'refs/heads/main' && github.actor == 'LincolnTryJoy' && github.triggering_actor == 'LincolnTryJoy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch approved private source
+        env:
+          REPO: ${{ secrets.GUEST_SOURCE_REPOSITORY }}
+          TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
+          SHA: ${{ inputs.source_sha }}
+          APPROVED_SHA: ${{ secrets.GUEST_DELIVERY_SHA }}
+          DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -z "$DEBUG" && "$REPO" =~ ^Lovappen/[a-zA-Z0-9_.-]+$ && "$SHA" =~ ^[a-f0-9]{40}$ && "$SHA" == "$APPROVED_SHA" && -n "$TOKEN" ]] || exit 60
+          [[ "$(GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq '.private' 2>/dev/null)" == true ]] || exit 61
+          mkdir source
+          cd source
+          (
+            git init -q &&
+              auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" &&
+              git -c credential.helper= -c http.extraHeader="Authorization: Basic $auth" \
+                -c protocol.file.allow=never -c protocol.ext.allow=never \
+                fetch --quiet --depth=1 --no-tags "https://github.com/$REPO.git" "$SHA" &&
+              [[ "$(git rev-parse FETCH_HEAD)" == "$SHA" ]] &&
+              git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD &&
+              rm -rf .git
+          ) >/dev/null 2>&1 || exit 62
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Verify candidate entry
+        run: |
+          set -euo pipefail
+          umask 077
+          unset GITHUB_STEP_SUMMARY GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE
+          cd source
+          npm --prefix games/arena/web ci >/dev/null 2>&1 || exit 50
+          npm --prefix games/arena/web exec -- playwright install --with-deps chromium webkit >/dev/null 2>&1 || exit 51
+          node scripts/verify-tapp-gpu-release.mjs >/dev/null 2>&1
+
+      - name: Store verified versioned entry files
+        env:
+          ENTRY_URL: ${{ secrets.GUEST_ENTRY_PUT }}
+          CONFIG_URL: ${{ secrets.GUEST_CONFIG_PUT }}
+          RELEASE_PREFIX: ${{ secrets.GUEST_RELEASE_PREFIX }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I - <<'PY' >/dev/null 2>&1
+          from html.parser import HTMLParser
+          import http.client
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          from urllib.parse import parse_qs, urlsplit
+
+          def parse_https_url(value):
+              if not re.fullmatch(r"https://[!-~]+", value) or "#" in value or chr(92) in value:
+                  raise ValueError()
+              return urlsplit(value)
+
+          try:
+              prefix = parse_https_url(os.environ["RELEASE_PREFIX"])
+          except ValueError:
+              sys.exit(70)
+          if (
+              not re.fullmatch(r"[a-z0-9][a-z0-9-]*-[0-9]+\.cos\.[a-z0-9-]+\.myqcloud\.com", prefix.netloc)
+              or not re.fullmatch(r"/[a-zA-Z0-9][a-zA-Z0-9_-]*/releases/[a-zA-Z0-9][a-zA-Z0-9._-]*/", prefix.path)
+              or prefix.geturl() != os.environ["RELEASE_PREFIX"] or prefix.query
+          ):
+              sys.exit(70)
+
+          output = Path.cwd() / "source/dist/tapp-gpu-verified"
+          if output.resolve() != output or not output.is_dir():
+              sys.exit(71)
+          files = (
+              ("pocket.config.json", "application/json", "CONFIG_URL"),
+              ("index.html", "text/html; charset=utf-8", "ENTRY_URL"),
+          )
+          uploads = []
+          for filename, media_type, env_name in files:
+              try:
+                  parsed = parse_https_url(os.environ[env_name])
+                  signed_headers = parse_qs(parsed.query).get("q-header-list", [])
+                  if (
+                      parsed.netloc != prefix.netloc or parsed.path != prefix.path + filename
+                      or len(signed_headers) != 1
+                      or not {"content-type", "x-cos-forbid-overwrite"}.issubset(signed_headers[0].split(";"))
+                  ):
+                      sys.exit(72)
+              except ValueError:
+                  sys.exit(72)
+              candidate = output / filename
+              if candidate.is_symlink() or not candidate.is_file() or not candidate.stat().st_size:
+                  sys.exit(73)
+              uploads.append((parsed.path + "?" + parsed.query, media_type, candidate))
+
+          class BaseParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.bases = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "base":
+                      self.bases.append([value for name, value in attrs if name == "href"])
+
+          expected_base = "/" + prefix.path.split("/", 2)[2]
+          parser = BaseParser()
+          try:
+              parser.feed((output / "index.html").read_text(encoding="utf-8"))
+              parser.close()
+          except (OSError, ValueError, AssertionError):
+              sys.exit(78)
+          if parser.bases != [[expected_base]]:
+              sys.exit(78)
+
+          for index, (target, media_type, candidate) in enumerate(uploads):
+              try:
+                  with candidate.open("rb") as body:
+                      connection = http.client.HTTPSConnection(prefix.netloc, timeout=45)
+                      try:
+                          connection.request("PUT", target, body=body, headers={
+                              "Content-Length": str(os.fstat(body.fileno()).st_size),
+                              "Content-Type": media_type,
+                              "x-cos-forbid-overwrite": "true",
+                          })
+                          if connection.getresponse().status not in (200, 201, 204):
+                              sys.exit(74 + index)
+                      finally:
+                          connection.close()
+              except (OSError, http.client.HTTPException):
+                  sys.exit(76 + index)
+          PY
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf -- source >/dev/null 2>&1
