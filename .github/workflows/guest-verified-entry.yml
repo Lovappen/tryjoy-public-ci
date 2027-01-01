@@ -67,6 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 -I - <<'PY' >/dev/null 2>&1
+          from html.parser import HTMLParser
           import http.client
           import os
           from pathlib import Path
@@ -114,6 +115,25 @@ jobs:
               if candidate.is_symlink() or not candidate.is_file() or not candidate.stat().st_size:
                   sys.exit(73)
               uploads.append((parsed.path + "?" + parsed.query, media_type, candidate))
+
+          class BaseParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.bases = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "base":
+                      self.bases.append([value for name, value in attrs if name == "href"])
+
+          expected_base = "/" + prefix.path.split("/", 2)[2]
+          parser = BaseParser()
+          try:
+              parser.feed((output / "index.html").read_text(encoding="utf-8"))
+              parser.close()
+          except (OSError, ValueError, AssertionError):
+              sys.exit(78)
+          if parser.bases != [[expected_base]]:
+              sys.exit(78)
 
           for index, (target, media_type, candidate) in enumerate(uploads):
               try:
