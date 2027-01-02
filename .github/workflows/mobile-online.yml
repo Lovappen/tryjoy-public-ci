@@ -84,6 +84,7 @@ jobs:
 
       - name: Prepare build dependencies
         env:
+          USE_FUNAPP_PREBUILT_UNITY: "1"
           USE_ACTION_FLUTTER: "1"
           SOURCE_TOKEN: ${{ secrets.TRYFUN_SOURCE_TOKEN }}
           UNITY_REPOSITORY: ${{ vars.FUNUNITY_SOURCE_REPOSITORY }}

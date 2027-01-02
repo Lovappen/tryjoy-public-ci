@@ -52,11 +52,15 @@ ASKPASS
     ;;
   dependencies)
     : "${SOURCE_TOKEN:?}"
-    asset="unity_workspace_${PLATFORM}.zip"
-    download_asset "$UNITY_REPOSITORY" "$asset" "$UNITY_SHA256"
     cd "$work/source"
-    unzip -qo "$work/$asset"
-    rm "$work/$asset"
+    if [[ "$PLATFORM" == android && "${USE_FUNAPP_PREBUILT_UNITY:-}" == 1 ]]; then
+      GH_TOKEN="$SOURCE_TOKEN" python3 tools/prepare_domestic_android_unity.py
+    else
+      asset="unity_workspace_${PLATFORM}.zip"
+      download_asset "$UNITY_REPOSITORY" "$asset" "$UNITY_SHA256"
+      unzip -qo "$work/$asset"
+      rm "$work/$asset"
+    fi
     if [[ "$PLATFORM" == ios ]]; then
       [[ -f unity_workspace/ios/artifacts/UnityFramework.podspec ]]
       asset="intiface-central-artifacts-ios.zip"
